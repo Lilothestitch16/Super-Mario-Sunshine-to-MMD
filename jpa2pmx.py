@@ -1,0 +1,411 @@
+"""jpa2pmx: Super Mario Sunshine JParticle effect (.jpa, JEFFjpa1) -> PMX particle carrier + MME .fx
+
+The PMX holds N camera-facing quads (N = the most particles the emitter can have alive),
+all weighted to an "emitter" bone.  Each quad's AddUV1/AddUV3 carry its particle index and
+random seeds; the generated .fx runs the JPA emitter on the GPU from the decoded parameters:
+spawn timing, emitter volume, initial velocity, drag, fields, alpha/scale timing, colour
+tables, the JPA TEV colour combine, blending and alpha test.  Move/rotate the emitter bone
+(or give it an outside parent) to place the effect.
+
+usage: jpa2pmx.py effect.jpa [...] -o outdir [--scale 0.125] [--max-particles 1024]
+"""
+import os, math, struct, argparse
+import numpy as np
+import jpa, gxtex, dds
+from bmd2mmd import write_pmx, write_emd, safe_ident
+
+ST_BF = ['ZERO', 'ONE', 'SRCCOLOR', 'INVSRCCOLOR', 'SRCCOLOR', 'INVSRCCOLOR', 'SRCALPHA', 'INVSRCALPHA', 'DESTALPHA', 'INVDESTALPHA']
+ST_C = ['false', '<', '<=', '==', '!=', '>=', '>', 'true']      # JPA compare order
+ST_Z = ['NEVER', 'LESS', 'LESSEQUAL', 'EQUAL', 'NOTEQUAL', 'GREATEREQUAL', 'GREATER', 'ALWAYS']
+# colorInSelect -> TEV d + lerp(a, b, c) with C0 = prm colour, C1 = env colour
+COLOR_IN = {0: 'tex.rgb', 1: 'prm.rgb * tex.rgb', 2: 'lerp(prm.rgb, 1.0, tex.rgb)', 3: 'lerp(env.rgb, prm.rgb, tex.rgb)',
+            4: 'tex.rgb * prm.rgb + env.rgb', 5: 'prm.rgb'}
+AXIAL_SHAPES = {1, 3, 4, 5, 6}        # Line, Direction(Cross), Stripe(Cross): stretched along velocity
+
+
+def f(v): return ('%.6g' % v)
+
+
+def acmp_expr(cmp, ref):
+    op = ST_C[cmp]
+    return op if op in ('true', 'false') else '(A %s %d.0)' % (op, ref)
+def fv(vals): return 'float%d(%s)' % (len(vals), ', '.join(f(x) for x in vals))
+
+
+def bti_from_bytes(data, off):
+    b = struct.unpack_from('>BBHHBBBBHI', data, off)
+    mipcnt = data[off + 0x18]
+    data_off, = struct.unpack_from('>I', data, off + 0x1C)
+    return dict(fmt=b[0], w=b[2], h=b[3], wrap_s=b[4], wrap_t=b[5], pal_fmt=b[7], pal_cnt=b[8],
+                pal_off=off + b[9], data_off=off + data_off, mips=mipcnt)
+
+
+def write_ramp_dds(path, rows):
+    """rows: list of colour lists (RGBA 0-255) -> single-mip A8R8G8B8 DDS, one row each."""
+    w = max(len(r) for r in rows); h = len(rows)
+    img = np.zeros((h, w, 4), np.uint8)
+    for y, r in enumerate(rows):
+        a = np.array(r, np.uint8); img[y, :len(a)] = a; img[y, len(a):] = a[-1]
+    with open(path, 'wb') as fp:
+        fp.write(dds._header(w, h, 1, w * 4, dds.PF_ARGB)); fp.write(img[..., [2, 1, 0, 3]].tobytes())
+    return w
+
+
+def particle_budget(b):
+    life_max = b['life_time']
+    per_frame = b['div_number'] if (b['flags'] & 2 and b['div_number']) else b['rate']
+    if b['max_frame'] > 0:
+        n = per_frame * b['max_frame']
+    else:
+        n = per_frame * life_max + 1
+    return max(1, int(math.ceil(n))), per_frame
+
+
+def convert(path, outdir, scale=0.125, max_particles=1024):
+    r = jpa.parse(path)
+    import re
+    name = safe_ident(re.sub(r'^[0-9a-f]{8}-', '', os.path.splitext(os.path.basename(path))[0]))
+    d = os.path.join(outdir, name); os.makedirs(os.path.join(d, 'tex'), exist_ok=True)
+    b, s, e = r['bem'], r['bsp'], r['esp']
+    notes = []
+
+    # ---- textures
+    tex_files = []
+    for t in r['textures']:
+        bt = bti_from_bytes(r['data'], t['offset'])
+        pal = gxtex.read_palette(r['data'], bt['pal_off'], bt['pal_fmt'], bt['pal_cnt']) if bt['fmt'] in (8, 9, 10) else None
+        fn = safe_ident(t['name']) + '.dds'
+        dds.gx_to_dds(os.path.join(d, 'tex', fn), r['data'], bt, pal)
+        tex_files.append((fn, bt))
+    main_tex = tex_files[min(s['tex_idx'], len(tex_files) - 1)] if tex_files else None
+    second = None
+    if r['etx'] and r['etx']['second_tex'] >= 0 and r['etx']['second_tex'] < len(tex_files):
+        second = tex_files[r['etx']['second_tex']]
+    if r['etx'] and r['etx']['ind_mode']:
+        notes.append('ETX1 indirect distortion not emulated')
+    if s['tex_idx_anim']:
+        notes.append('texture index animation uses frame 0 only')
+
+    # ---- colour tables
+    has_ramp = bool(s['prm_anim'] or s['env_anim'])
+    ramp_len = 1
+    if has_ramp:
+        prm_rows = s['prm_anim'] or [s['color_prm']]
+        env_rows = s['env_anim'] or [s['color_env']]
+        ramp_len = write_ramp_dds(os.path.join(d, 'tex', name + '_colorramp.dds'), [prm_rows, env_rows])
+
+    # ---- particle budget & per-particle randoms
+    n, per_frame = particle_budget(b)
+    if n > max_particles:
+        notes.append('particle budget %d clamped to %d' % (n, max_particles)); n = max_particles
+    rng = np.random.default_rng(abs(hash(name)) % (2 ** 32))
+    rnd = rng.random((n, 8))
+
+    # ---- geometry: 4 verts per particle, all at the emitter origin
+    corners = np.array([[0, 0], [1, 0], [0, 1], [1, 1]], float)
+    V = n * 4
+    pos = np.zeros((V, 3)); nrm = np.tile([0, 0, -1.0], (V, 1))
+    uv = np.tile(corners, (n, 1))
+    idx = np.repeat(np.arange(n), 4)
+    add1 = np.column_stack([idx, rnd[idx, 0], rnd[idx, 1], rnd[idx, 2]])
+    add2 = np.ones((V, 4))
+    add3 = np.column_stack([rnd[idx, 3], rnd[idx, 4], rnd[idx, 5], rnd[idx, 6]])
+    faces = []
+    for p in range(n):
+        a = p * 4; faces += [a, a + 1, a + 2, a + 1, a + 3, a + 2]
+    bones = [dict(name='センター', name_en='center', pos=np.zeros(3), parent=-1),
+             dict(name='emitter', name_en='emitter', pos=np.zeros(3), parent=0, tail=(0, 2, 0))]
+    mat = dict(name=name, name_en=name, diffuse=(1, 1, 1, 1), ambient=(0, 0, 0), flags=0x01, tex=0 if main_tex else -1,
+               memo='JPA particle carrier: %d particles; requires %s.fx (MME)' % (n, name), nidx=len(faces))
+    model = dict(name=name, comment='JParticle effect %s converted by jpa2pmx (%d particles). Move the "emitter" bone to place it.' % (
+                 os.path.basename(path), n), verts=dict(pos=pos, nrm=nrm, uv=uv, add=[add1, add2, add3, np.zeros((V, 4))], bone=np.ones(V, int)),
+                 n_adduv=4, faces=np.array(faces), materials=[mat], bones=bones,
+                 textures=['tex\\' + main_tex[0]] if main_tex else [])
+    write_pmx(os.path.join(d, name + '.pmx'), model)
+
+    # ---- fields -> constant acceleration / constant velocity / random drift
+    accel = np.zeros(3); const_vel = np.zeros(3); rand_drift = 0.0
+    for fl in r['fields']:
+        vec = np.array(fl['dir'], float) * fl['mag']
+        if fl['type'] in (0, 1):      # Gravity, Air
+            if fl['vel_type'] == 2: const_vel += vec
+            else: accel += vec
+        elif fl['type'] == 5:         # Random
+            rand_drift += fl['mag']
+        elif fl['type'] == 6:         # Drag handled by air resistance approximation
+            notes.append('Drag field folded into air resistance')
+        else:
+            notes.append('%s field not emulated' % jpa.FIELD_NAMES[fl['type']])
+    vel_dir = b['vel_dir']
+    for k in r['keys']:
+        if jpa.KEY_NAMES[k['type']] == 'InitialVelDir':
+            vel_dir = sum(v[1] for v in k['keys']) / len(k['keys'])
+            notes.append('InitialVelDir keyframes averaged to %.2f' % vel_dir)
+        else:
+            notes.append('KFA1 %s keyframes not emulated' % jpa.KEY_NAMES[k['type']])
+
+    life = b['life_time']; drag = b['air_resist'] if b['air_resist'] > 0 else 1.0
+    loop_len = (b['start_frame'] + (b['max_frame'] if b['max_frame'] > 0 else 0) + life + 30)
+    em_rot = b['rot']
+    # emitter local frame: Rz*Ry*Rx like J3D
+    cx, sx, cy, sy, cz, sz = math.cos(em_rot[0]), math.sin(em_rot[0]), math.cos(em_rot[1]), math.sin(em_rot[1]), math.cos(em_rot[2]), math.sin(em_rot[2])
+    Rm = np.array([[cz, -sz, 0], [sz, cz, 0], [0, 0, 1]]) @ np.array([[cy, 0, sy], [0, 1, 0], [-sy, 0, cy]]) @ np.array([[1, 0, 0], [0, cx, -sx], [0, sx, cx]])
+    shape_axial = s['shape'] in AXIAL_SHAPES
+    blend_mode, bsrc, bdst = s['blend']
+    acmp0, aref0, aop, acmp1, aref1 = s['alpha_cmp']
+    ztest, zcmp, zwrite = s['z']
+
+    esp = e or dict(alpha_enable=False, scale_enable=False, rot_enable=False, alpha_in_timing=0, alpha_out_timing=1,
+                    alpha_in=1, alpha_base=1, alpha_out=1, scale_in_timing=0, scale_out_timing=1, scale_in=(1, 1),
+                    scale_out=(1, 1), rot_angle=0, rot_speed=0, rot_angle_rndm=0, rot_speed_rndm=0, scale_out_rndm=0)
+    S = {}
+    S['P'] = dict(
+        name=name, src=os.path.basename(path), n=n, per_frame=f(per_frame), rate=f(b['rate']),
+        continuous=1 if b['max_frame'] <= 0 else 0, max_frame=b['max_frame'], start=b['start_frame'], life=life,
+        life_rndm=f(b['life_time_rndm']), volume=b['volume_type'], vsize=f(b['volume_size']), vsweep=f(b['volume_sweep'] or 1.0),
+        vminrad=f(b['volume_min_rad']), fixed_interval=1 if (b['flags'] & 2) else 0, divn=max(1, b['div_number']),
+        omni=f(b['vel_omni']), axis=f(b['vel_axis']), vrnd=f(b['vel_rndm']), vdir=f(vel_dir), spread=f(b['spread']),
+        vratio=f(b['init_vel_ratio']), edir=fv(b['dir']), etrans=fv(b['trans']), escale=fv(b['scale']),
+        erot0=fv(Rm[0]), erot1=fv(Rm[1]), erot2=fv(Rm[2]),
+        drag=f(drag), drag_rndm=f(b['air_resist_rndm']), accel=fv(accel), cvel=fv(const_vel), rdrift=f(rand_drift),
+        base_size=fv(s['base_size']), axial=1 if shape_axial else 0, yonly=1 if s['shape'] == 10 else 0,
+        prm=fv([c / 255 for c in s['color_prm']]), env=fv([c / 255 for c in s['color_env']]),
+        has_ramp=1 if has_ramp else 0, ramp_len=f(max(1, (s['color_anim_max'] or 1))),
+        color_in=COLOR_IN.get(s['color_in_select'], 'tex.rgb * prm.rgb'),
+        a_en=1 if esp['alpha_enable'] else 0, a_in_t=f(esp['alpha_in_timing']), a_out_t=f(esp['alpha_out_timing']),
+        a_in=f(esp['alpha_in']), a_base=f(esp['alpha_base']), a_out=f(esp['alpha_out']),
+        s_en=1 if esp['scale_enable'] else 0, s_in_t=f(esp['scale_in_timing']), s_out_t=f(esp['scale_out_timing']),
+        s_in=fv(esp['scale_in']), s_out=fv(esp['scale_out']),
+        r_en=1 if esp['rot_enable'] else 0, r_angle=f(esp['rot_angle']), r_speed=f(esp['rot_speed']),
+        r_angle_rndm=f(esp['rot_angle_rndm']), r_speed_rndm=f(esp['rot_speed_rndm']),
+        units=f(scale), loop_len=loop_len,
+        tex=main_tex[0] if main_tex else '', wrap='WRAP' if (main_tex and main_tex[1]['wrap_s']) else 'CLAMP',
+        has_tex=1 if main_tex else 0, second=second[0] if second else '', has_second=1 if second else 0,
+        tiling=fv(s['tiling']) if all(s['tiling']) else 'float2(1, 1)',
+        acond='%s %s %s' % (acmp_expr(acmp0, aref0), ['&&', '||', '!=', '=='][aop], acmp_expr(acmp1, aref1)),
+        aref0=aref0, aref1=aref1,
+        states=('AlphaBlendEnable = %s; SrcBlend = %s; DestBlend = %s; ZEnable = %s; ZFunc = %s; ZWriteEnable = %s; CullMode = NONE;' % (
+            'TRUE' if blend_mode == 1 else 'FALSE', ST_BF[bsrc], ST_BF[bdst], 'TRUE' if ztest else 'FALSE', ST_Z[zcmp], 'TRUE' if zwrite else 'FALSE')),
+        notes='\n'.join('//   NOTE: ' + x for x in notes) or '//   (no approximations)',
+        summary='//   emitter %s size %d, %s, rate %.3g/frame, life %d, max %d, start %d; shape %s %s; blend %s/%s' % (
+            jpa.VOLUME_NAMES[b['volume_type']], b['volume_size'], 'continuous' if b['max_frame'] <= 0 else 'burst',
+            b['rate'], life, b['max_frame'], b['start_frame'], jpa.SHAPE_NAMES[s['shape']], tuple(round(x, 2) for x in s['base_size']),
+            ST_BF[bsrc], ST_BF[bdst]))
+    fx = FX_TEMPLATE % S['P']
+    fx = fx.replace('ACOND', S['P']['acond'])
+    open(os.path.join(d, name + '.fx'), 'w', encoding='utf-8').write(fx)
+    write_emd(os.path.join(d, name + '.emd'), name + '.fx')
+    print('%s: %s %d particles, %s, texture %s%s -> %s' % (
+        os.path.basename(path), jpa.SHAPE_NAMES[s['shape']], n, 'continuous' if b['max_frame'] <= 0 else 'burst',
+        main_tex[0] if main_tex else '-', ' + ramp' if has_ramp else '', os.path.join(d, name + '.pmx')))
+    for x in notes:
+        print('   note:', x)
+    return d
+
+
+FX_TEMPLATE = r'''// %(name)s.fx - JParticle emitter %(src)s, generated by jpa2pmx
+%(summary)s
+%(notes)s
+// Vertex layout (4 AddUV slots like every converted PMX; particle carriers reuse them for particle data):
+// UV = quad corner, AddUV1 = (particle index, rnd0, rnd1, rnd2), AddUV2 = white, AddUV3 = (rnd3..rnd6), AddUV4 = 0
+// The emitter follows the PMX bone "emitter". Time follows the MMD timeline (30 game frames per second).
+
+float4x4 ViewProjMatrix : VIEWPROJECTION;
+float4x4 ViewMatrixInverse : VIEWINVERSE;
+float    Time : TIME < bool SyncInEditMode = true; >;
+float4   MatDiffuse : DIFFUSE < string Object = "Geometry"; >;
+float4x4 EmitterMatrix : CONTROLOBJECT < string name = "(self)"; string item = "emitter"; >;
+
+float StartFrame < string UIName = "Start frame"; string UIWidget = "Spinner"; float UIStep = 1; > = 0;
+float LoopLength < string UIName = "Loop length (0=off)"; string UIWidget = "Spinner"; float UIStep = 1; > = %(loop_len)d;
+float SpeedScale < string UIName = "Speed"; string UIWidget = "Slider"; float UIMin = 0; float UIMax = 4; > = 1.0;
+float SizeScale  < string UIName = "Size"; string UIWidget = "Slider"; float UIMin = 0; float UIMax = 4; > = 1.0;
+
+static const float  UNITS = %(units)s;           // game units -> MMD units
+static const float  N = %(n)d;
+static const float  PER_FRAME = %(per_frame)s;
+static const bool   CONTINUOUS = %(continuous)d;
+static const float  MAX_FRAME = %(max_frame)d, START = %(start)d, LIFE = %(life)d, LIFE_RNDM = %(life_rndm)s;
+static const int    VOLUME = %(volume)d;
+static const float  VSIZE = %(vsize)s, VSWEEP = %(vsweep)s, VMINRAD = %(vminrad)s;
+static const bool   FIXED_INTERVAL = %(fixed_interval)d;
+static const float  DIVN = %(divn)d;
+static const float  OMNI = %(omni)s, AXIS = %(axis)s, VRND = %(vrnd)s, VDIR = %(vdir)s, SPREAD = %(spread)s, VRATIO = %(vratio)s;
+static const float3 EDIR = %(edir)s, ETRANS = %(etrans)s, ESCALE = %(escale)s;
+static const float3x3 EROT = { %(erot0)s, %(erot1)s, %(erot2)s };
+static const float  DRAG = %(drag)s, DRAG_RNDM = %(drag_rndm)s, RAND_DRIFT = %(rdrift)s;
+static const float3 ACCEL = %(accel)s, CONST_VEL = %(cvel)s;
+static const float2 BASE_SIZE = %(base_size)s;
+static const bool   AXIAL = %(axial)d, Y_BILLBOARD = %(yonly)d;
+static const float4 PRM = %(prm)s, ENV = %(env)s;
+static const bool   HAS_RAMP = %(has_ramp)d;
+static const float  RAMP_LEN = %(ramp_len)s;
+static const bool   A_EN = %(a_en)d, S_EN = %(s_en)d, R_EN = %(r_en)d;
+static const float  A_IN_T = %(a_in_t)s, A_OUT_T = %(a_out_t)s, A_IN = %(a_in)s, A_BASE = %(a_base)s, A_OUT = %(a_out)s;
+static const float  S_IN_T = %(s_in_t)s, S_OUT_T = %(s_out_t)s;
+static const float2 S_IN = %(s_in)s, S_OUT = %(s_out)s;
+static const float  R_ANGLE = %(r_angle)s, R_SPEED = %(r_speed)s, R_ANGLE_RNDM = %(r_angle_rndm)s, R_SPEED_RNDM = %(r_speed_rndm)s;
+static const float2 TILING = %(tiling)s;
+static const float  AREF0 = %(aref0)d, AREF1 = %(aref1)d;
+
+#if %(has_tex)d
+texture2D Tex < string ResourceName = "tex/%(tex)s"; >;
+sampler2D TexSamp = sampler_state { texture = <Tex>; MINFILTER = LINEAR; MAGFILTER = LINEAR; MIPFILTER = LINEAR; ADDRESSU = %(wrap)s; ADDRESSV = %(wrap)s; };
+#endif
+#if %(has_second)d
+texture2D Tex2 < string ResourceName = "tex/%(second)s"; >;
+sampler2D Tex2Samp = sampler_state { texture = <Tex2>; MINFILTER = LINEAR; MAGFILTER = LINEAR; MIPFILTER = LINEAR; ADDRESSU = CLAMP; ADDRESSV = CLAMP; };
+#endif
+#if %(has_ramp)d
+texture2D Ramp < string ResourceName = "tex/%(name)s_colorramp.dds"; >;
+sampler2D RampSamp = sampler_state { texture = <Ramp>; MINFILTER = POINT; MAGFILTER = POINT; MIPFILTER = NONE; ADDRESSU = CLAMP; ADDRESSV = CLAMP; };
+#endif
+
+struct VS_IN  { float4 Pos : POSITION; float2 Tex : TEXCOORD0; float4 Add1 : TEXCOORD1; float4 Add2 : TEXCOORD2; float4 Add3 : TEXCOORD3; };
+struct VS_OUT { float4 Pos : POSITION; float2 Tex : TEXCOORD0; float4 Prm : COLOR0; float4 Env : COLOR1; };
+
+float3 RandDir(float u, float v)
+{
+    float z = u * 2 - 1, a = v * 6.2831853, r = sqrt(saturate(1 - z * z));
+    return float3(r * cos(a), z, r * sin(a));
+}
+
+// position after t frames with per-frame drag d and constant acceleration a (closed form)
+float3 Integrate(float3 v0, float3 a, float d, float t)
+{
+    float k = -log(max(d, 1e-4));
+    if (k < 1e-4) return v0 * t + 0.5 * a * t * t;
+    float e = exp(-k * t);
+    return (a / k) * t + (v0 - a / k) * (1 - e) / k;
+}
+
+float Timing(float p, float tin, float tout, float vin, float vbase, float vout)
+{
+    if (p < tin)  return lerp(vin, vbase, p / max(tin, 1e-4));
+    if (p > tout) return lerp(vbase, vout, (p - tout) / max(1 - tout, 1e-4));
+    return vbase;
+}
+
+VS_OUT VS(VS_IN In)
+{
+    VS_OUT Out = (VS_OUT)0;
+    float i = In.Add1.x;
+    float4 r0 = float4(In.Add1.yzw, In.Add3.x), r1 = In.Add3.yzww;
+
+    // ---- spawn time and age (game frames)
+    float frame = (Time * 30.0 - StartFrame) * SpeedScale;
+    if (LoopLength > 0 && !CONTINUOUS) frame = fmod(max(frame, 0), LoopLength);
+    float spawn = START + ((PER_FRAME >= 1) ? floor(i / PER_FRAME) : i / max(PER_FRAME, 1e-4));
+    float life = LIFE * (1 - LIFE_RNDM * r0.x);
+    float age = frame - spawn;
+    if (CONTINUOUS) {
+        float period = N / max(PER_FRAME, 1e-4);
+        age = (frame >= spawn) ? fmod(frame - spawn, period) : -1;
+    }
+    if (age < 0 || age >= life) { Out.Pos = float4(0, 0, 0, 0); return Out; }
+    float p = age / life;
+
+    // ---- emitter volume (game units, emitter space)
+    float3 pos = 0, odir = RandDir(r0.y, r0.z);
+    float rad = VSIZE * lerp(VMINRAD, 1, r0.w);
+    float ang = (FIXED_INTERVAL ? (fmod(i, DIVN) / DIVN) : r0.y) * 6.2831853 * VSWEEP;
+    if (VOLUME == 0) pos = (r1.xyz - 0.5) * VSIZE;                                   // cube
+    else if (VOLUME == 1) { pos = odir * rad; }                                       // sphere
+    else if (VOLUME == 2) { pos = float3(sin(ang) * rad, (r1.x - 0.5) * VSIZE, cos(ang) * rad); }   // cylinder
+    else if (VOLUME == 3) { pos = float3(sin(ang), 0, cos(ang)) * VSIZE + odir * VSIZE * VMINRAD; } // torus
+    else if (VOLUME == 5) { pos = float3(sin(ang), 0, cos(ang)) * rad; }              // circle
+    else if (VOLUME == 6) { pos = float3((r1.x - 0.5) * VSIZE, 0, 0); }               // line
+    float3 omniDir = (VOLUME == 4 || length(pos) < 1e-3) ? odir : normalize(pos);
+    if (VOLUME == 5 || VOLUME == 2) omniDir = normalize(float3(pos.x, 0, pos.z) + 1e-5);
+    float3 axisDir = normalize(float3(pos.x, 0, pos.z) + 1e-5);
+
+    // ---- initial velocity
+    float3 cone = normalize(EDIR + (RandDir(r1.y, r1.z) * SPREAD));
+    float3 v0 = OMNI * omniDir + AXIS * axisDir + VDIR * cone + VRND * (r1.xyz * 2 - 1);
+    v0 *= 1 + VRATIO * (r0.x * 2 - 1);
+
+    // ---- integrate: drag, field acceleration, field velocity, random drift
+    float drag = DRAG * (1 - DRAG_RNDM * r0.w);
+    float3 drift = RAND_DRIFT * (float3(r1.z, r1.x, r1.y) * 2 - 1) * 0.5;
+    float3 ofs = Integrate(v0, ACCEL, drag, age) + (CONST_VEL + drift) * age;
+    float3 vel = v0 * pow(max(drag, 1e-4), age) + ACCEL * age + CONST_VEL;
+    float3 local = mul(EROT, (pos + ofs) * ESCALE) + ETRANS;
+    float3 lvel  = mul(EROT, vel);
+
+    // ---- to MMD space (Z mirror, units) and through the emitter bone
+    float3 mmdLocal = float3(local.x, local.y, -local.z) * UNITS;
+    float3 mmdVel   = float3(lvel.x, lvel.y, -lvel.z);
+    float3 center = mul(float4(mmdLocal, 1), EmitterMatrix).xyz;
+    float3 wvel = mul(mmdVel, (float3x3)EmitterMatrix);
+
+    // ---- size, rotation, billboard
+    float2 scl = 1;
+    if (S_EN) scl = float2(Timing(p, S_IN_T, S_OUT_T, S_IN.x, 1, S_OUT.x), Timing(p, S_IN_T, S_OUT_T, S_IN.y, 1, S_OUT.y));
+    float2 halfSize = BASE_SIZE * scl * 25.0 * UNITS * SizeScale;
+    float2 c = In.Tex * 2 - 1;
+    float3 right = ViewMatrixInverse[0].xyz, up = ViewMatrixInverse[1].xyz;
+    if (Y_BILLBOARD) up = float3(0, 1, 0);
+    if (AXIAL && length(wvel) > 1e-5) {
+        float3 dir = normalize(wvel);
+        float3 side = normalize(cross(dir, ViewMatrixInverse[2].xyz) + 1e-6);
+        right = dir; up = side;
+        c.x = In.Tex.x;                 // anchored at the particle, extending along the velocity
+        halfSize.x *= 2;
+    }
+    if (R_EN && !AXIAL) {
+        float a = R_ANGLE + R_ANGLE_RNDM * r0.y + (R_SPEED * (1 + R_SPEED_RNDM * (r0.z * 2 - 1))) * age;
+        float sa = sin(a), ca = cos(a);
+        c = float2(c.x * ca - c.y * sa, c.x * sa + c.y * ca);
+    }
+    float3 wpos = center + right * c.x * halfSize.x + up * c.y * halfSize.y;
+    Out.Pos = mul(float4(wpos, 1), ViewProjMatrix);
+    Out.Tex = In.Tex * TILING;
+
+    // ---- colours
+    float4 prm = PRM, env = ENV;
+#if %(has_ramp)d
+    float u = (min(age, RAMP_LEN) + 0.5) / (RAMP_LEN + 1);
+    prm = tex2Dlod(RampSamp, float4(u, 0.25, 0, 0));
+    env = tex2Dlod(RampSamp, float4(u, 0.75, 0, 0));
+#endif
+    if (A_EN) prm.a *= Timing(p, A_IN_T, A_OUT_T, A_IN, A_BASE, A_OUT);
+    Out.Prm = prm; Out.Env = env;
+    return Out;
+}
+
+float4 PS(VS_OUT In) : COLOR0
+{
+    float4 prm = In.Prm, env = In.Env;
+    float4 tex = 1;
+#if %(has_tex)d
+    tex = tex2D(TexSamp, In.Tex);
+#endif
+    float4 c;
+    c.rgb = %(color_in)s;
+    c.a = tex.a * prm.a;
+#if %(has_second)d
+    c *= tex2D(Tex2Samp, In.Tex / TILING);
+#endif
+    float A = round(saturate(c.a) * 255);
+    clip((ACOND) ? 1 : -1);
+    c.a *= MatDiffuse.a;
+    return saturate(c);
+}
+
+#define STATES %(states)s
+technique MainTec   < string MMDPass = "object";    > { pass P { STATES VertexShader = compile vs_3_0 VS(); PixelShader = compile ps_3_0 PS(); } }
+technique MainTecSS < string MMDPass = "object_ss"; > { pass P { STATES VertexShader = compile vs_3_0 VS(); PixelShader = compile ps_3_0 PS(); } }
+technique EdgeTec   < string MMDPass = "edge";      > { }
+technique ShadowTec < string MMDPass = "shadow";    > { }
+technique ZplotTec  < string MMDPass = "zplot";     > { }
+'''
+
+
+if __name__ == '__main__':
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('files', nargs='+'); ap.add_argument('-o', '--outdir', default='.')
+    ap.add_argument('--scale', type=float, default=0.125)
+    ap.add_argument('--max-particles', type=int, default=1024)
+    a = ap.parse_args()
+    for fn in a.files:
+        convert(fn, a.outdir, a.scale, a.max_particles)

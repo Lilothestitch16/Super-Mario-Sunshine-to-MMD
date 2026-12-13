@@ -1,0 +1,51 @@
+#!/bin/sh
+# Rebuild every converted asset in this package from the original game files.
+# usage: sh tools/build_all.sh <folder with the .bmd/.bmt/.btk/.bti/scene.bin files> <outdir>
+set -e
+IN=${1:-.}; OUT=${2:-out}; T=$(dirname "$0")
+f() { ls "$IN/$1" "$IN"/*-"$1" 2>/dev/null | head -1; }   # exact name, optionally with a "<prefix>-" upload hash
+conv() { name=$1; shift; src=$(f "$name.bmd"); [ -n "$src" ] && python3 "$T/bmd2mmd.py" "$src" "$OUT/$name" --name "$name" "$@"; }
+conv map
+conv sky --bmt "$(f sky.bmt)" --btk "$(f sky.btk)"
+conv sea --btk "$(f sea.btk)"
+conv seaindirect --btk "$(f seaindirect.btk)"
+conv kibako --bmt "$(f kibako.bmt)"
+conv belldolpic --kalpha-morph 0
+conv monumentshine --kalpha-morph 0
+for n in democannon basket dptmontefence dptweathercock manhole palmleaf palmnormal \
+         super_rock super_rock_down back_nozzle_item batu_sign billboardsun bottle_large bottle_short \
+         chip_shine_model1 coin coin_blue coin_red shine shine_empty; do conv $n; done
+for b in wave flagmonte flagredsun flagwhite; do
+  src=$(f "$b.bti"); [ -z "$src" ] && continue
+  mkdir -p /tmp/bti_build && cp "$src" /tmp/bti_build/$b.bti
+  python3 "$T/bti2png.py" /tmp/bti_build/$b.bti -o "$OUT/bti"
+  if [ $b = wave ]; then python3 "$T/bti2pmx.py" /tmp/bti_build/$b.bti -o "$OUT/bti_pmx" --mode plane --width 200 --segments 1
+  else python3 "$T/bti2pmx.py" /tmp/bti_build/$b.bti -o "$OUT/bti_pmx"; fi
+done
+for e in democannon_a democannon_b democannon_c democannon_d democannon_e ms_pinna_funsui; do
+  src=$(f "$e.jpa"); [ -n "$src" ] && python3 "$T/jpa2pmx.py" "$src" -o "$OUT/effects"
+done
+# joint animations: converted only when the matching model is present (bck2vmd checks the skeleton)
+for a in "$IN"/*.bck; do
+  [ -e "$a" ] || continue
+  base=$(basename "$a" .bck); base=${base#*-}; mdl=${base%_*}
+  for cand in "$base" "$mdl"; do
+    m=$(f "$cand.bmd"); [ -n "$m" ] || continue
+    mkdir -p "$OUT/motions"
+    python3 "$T/bck2vmd.py" "$m" "$a" "$OUT/motions/$base.vmd" || true
+    break
+  done
+done
+# scene rig: bones carry the placements, and --transform-morphs adds one pos/rot/scale morph per object
+# (scene_transform_morphs.csv/.json beside it); set SCENE_MORPHS=0 to build the bone-only rig
+sc=$(f scene.bin)
+if [ -n "$sc" ]; then
+  if [ "${SCENE_MORPHS:-1}" = 0 ]; then
+    python3 "$T/scene2pmx.py" "$sc" "$OUT/scene" --models "$OUT"
+  else
+    python3 "$T/scene2pmx.py" "$sc" "$OUT/scene" --models "$OUT" --transform-morphs
+  fi
+fi
+[ -n "$sc" ] && python3 "$T/sun2pmx.py" "$sc" "$OUT" ${SUN_TEXTURE:+--texture "$SUN_TEXTURE"}
+# MMD project with every placed model; set PMM_ROOT to the Windows folder of the package for absolute paths
+[ -n "$sc" ] && python3 "$T/scene2pmm.py" "$sc" "$OUT" "$OUT/delfino_plaza.pmm" ${PMM_ROOT:+--root "$PMM_ROOT"}
