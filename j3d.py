@@ -74,8 +74,8 @@ def parse_vtx1(d, o, size):
         arr = np.frombuffer(raw[:n * dt.itemsize * ncomp], dtype=dt).astype(np.float64)
         arr = arr.reshape(n, ncomp)
         if typ != 4:
-            if a == 10:  # normals: fixed frac 6 for s8, 14 for s16
-                arr /= float(1 << (6 if typ == 1 else 14))
+            if a == 10:  # normals: GX hardware ignores the VAT frac for normals: s8 = 6, s16 = 14 (u8 7, u16 15)
+                arr /= float(1 << {0: 7, 1: 6, 2: 15, 3: 14}[typ])
             else:
                 arr /= float(1 << frac)
         arrays[a] = arr
@@ -119,6 +119,22 @@ def parse_evp1(d, o):
         w = be('%df' % c, d, wp); wp += 4 * c
         res.append(list(zip(idx, w)))
     return res
+
+
+def parse_evp1_ibm(d, o):
+    """EVP1 inverse bind matrices (3x4 floats, one per joint referenced by envelopes)."""
+    cnt, = be('H', d, o + 8)
+    if cnt == 0:
+        return {}
+    o_cnt, o_idx, o_w, o_mtx = be('4I', d, o + 0x0C)
+    counts = d[o + o_cnt:o + o_cnt + cnt]
+    joints = sorted(set(be('%dH' % sum(counts), d, o + o_idx)))
+    ibm = {}
+    for j in joints:
+        m = np.eye(4)
+        m[:3, :] = np.array(be('12f', d, o + o_mtx + j * 48)).reshape(3, 4)
+        ibm[j] = m
+    return ibm
 
 
 def parse_drw1(d, o):
@@ -386,6 +402,7 @@ class BMD:
         self.hier = parse_inf1(d, S['INF1'][0])
         self.vtx_formats, self.vtx = parse_vtx1(d, *S['VTX1'])
         self.evp = parse_evp1(d, S['EVP1'][0])
+        self.evp_ibm = parse_evp1_ibm(d, S['EVP1'][0])
         self.drw = parse_drw1(d, S['DRW1'][0])
         self.joints = parse_jnt1(d, S['JNT1'][0])
         self.shapes = parse_shp1(d, S['SHP1'][0])

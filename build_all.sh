@@ -36,16 +36,7 @@ for a in "$IN"/*.bck; do
     break
   done
 done
-# scene rig: bones carry the placements, and --transform-morphs adds one pos/rot/scale morph per object
-# (scene_transform_morphs.csv/.json beside it); set SCENE_MORPHS=0 to build the bone-only rig
-sc=$(f scene.bin)
-if [ -n "$sc" ]; then
-  if [ "${SCENE_MORPHS:-1}" = 0 ]; then
-    python3 "$T/scene2pmx.py" "$sc" "$OUT/scene" --models "$OUT"
-  else
-    python3 "$T/scene2pmx.py" "$sc" "$OUT/scene" --models "$OUT" --transform-morphs
-  fi
-fi
+sc=$(f scene.bin); [ -n "$sc" ] && python3 "$T/scene2pmx.py" "$sc" "$OUT/scene" --models "$OUT"
 [ -n "$sc" ] && python3 "$T/sun2pmx.py" "$sc" "$OUT" ${SUN_TEXTURE:+--texture "$SUN_TEXTURE"}
 # MMD project with every placed model; set PMM_ROOT to the Windows folder of the package for absolute paths
 [ -n "$sc" ] && python3 "$T/scene2pmm.py" "$sc" "$OUT" "$OUT/delfino_plaza.pmm" ${PMM_ROOT:+--root "$PMM_ROOT"}

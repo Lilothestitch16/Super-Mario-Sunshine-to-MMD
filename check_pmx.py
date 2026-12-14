@@ -10,7 +10,7 @@ def read_pmx(path):
         nonlocal o; v, = struct.unpack_from('<'+({1:'b',2:'h',4:'i'} if signed else {1:'B',2:'H',4:'i'})[sz], d, o); o += sz; return v
     name = s(); s(); s(); s()
     nv, = struct.unpack_from('<i', d, o); o += 4
-    P = []; C = []; UV=[]
+    P = []; C = []; UV=[]; N = []
     for _ in range(nv):
         v = struct.unpack_from('<8f', d, o); o += 32
         add = [struct.unpack_from('<4f', d, o+16*k) for k in range(nadd)]; o += 16*nadd
@@ -18,16 +18,16 @@ def read_pmx(path):
         if wt == 0: i(bs)
         else: i(bs); i(bs); o += 4
         o += 4
-        P.append(v[:3]); UV.append(v[6:8]); C.append(add[1])
+        P.append(v[:3]); N.append(v[3:6]); UV.append(v[6:8]); C.append(add[1])
     ni, = struct.unpack_from('<i', d, o); o += 4
     F = np.frombuffer(d, {1:'<u1',2:'<u2',4:'<i4'}[vs], ni, o).reshape(-1,3); o += ni*vs
     nt, = struct.unpack_from('<i', d, o); o += 4; texs = [s() for _ in range(nt)]
     nm, = struct.unpack_from('<i', d, o); o += 4; mats = []
     for _ in range(nm):
-        mn = s(); s(); o += 16+12+4+12; fl = d[o]; o += 1; o += 16+4; ti = i(ts); i(ts); o += 1; sh = d[o]; o += 1
-        if sh: o += 1
-        else: i(ts)
-        s(); fc, = struct.unpack_from('<i', d, o); o += 4; mats.append((mn, ti, fc, fl))
+        mn = s(); s(); col = struct.unpack_from('<4f3ff3f', d, o); o += 16+12+4+12; fl = d[o]; o += 1; o += 16+4; ti = i(ts); i(ts); o += 1; sh = d[o]; o += 1
+        if sh: toon = ('shared', d[o]); o += 1
+        else: toon = ('tex', i(ts))
+        s(); fc, = struct.unpack_from('<i', d, o); o += 4; mats.append((mn, ti, fc, fl, col, toon))
     nb, = struct.unpack_from('<i', d, o); o += 4
     for _ in range(nb):
         s(); s(); o += 12; i(bs); o += 4; fl, = struct.unpack_from('<H', d, o); o += 2
@@ -58,7 +58,7 @@ def read_pmx(path):
     nr, = struct.unpack_from('<i', d, o); o += 4; nj, = struct.unpack_from('<i', d, o); o += 4
     assert o == len(d), (o, len(d))
     assert sum(m[2] for m in mats) == ni and F.max() < nv
-    return dict(morphs=morphs, ver=ver, nadd=nadd, P=np.array(P), C=np.array(C), UV=np.array(UV), F=F, mats=mats, texs=texs, bones=nb)
+    return dict(morphs=morphs, ver=ver, nadd=nadd, P=np.array(P), N=np.array(N), C=np.array(C), UV=np.array(UV), F=F, mats=mats, texs=texs, bones=nb)
 
 def render(m, out, eye, target, fov=60, W=900, H=560, cull=True):
     P, C, F = m['P'], m['C'], m['F']

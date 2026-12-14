@@ -5,22 +5,13 @@ models, and places each one with an initial keyframe on its root bone: translati
 from scene.bin (Z mirrored, game cm -> MMD units), pivot-corrected so the object's origin lands
 on the placement.  Camera starts on Mario's spawn point; the light uses the game's object sun.
 
-With --morph-motion a .vmd is written beside the .pmm (same base name) that places every model
-through the scene rig's transform morphs instead of the bone poses: the rig (scene/scene.pmx,
-built with scene2pmx --transform-morphs) is loaded into the project too, each model's root bone
-is keyed at rest and its "<object>" morph is keyed 1, so the placement comes from the morph
-weight.  The rig's own helper vertices carry the translation; each model's root bone gets the
-placement's rotation/scale and the pivot correction, so the morph keys are safe to copy onto a
-model whose morph names differ.  Objects with no rig morph (lights, Mario spawn points, models
-without a placement) keep their bone keys.
-
 PMM layout written from the public nanoem PMM reader/writer documentation (MPL project).
 MMD stores model paths as given: pass --root with the folder this package lives in on the
 Windows machine (e.g. --root "C:\\MMD\\UserFile\\SMS") to get absolute paths MMD can open
 directly; without it paths are relative to the .pmm.
 
 usage: scene2pmm.py scene.bin package_dir out.pmm [--root WINPATH] [--scale 0.125]
-                   [--no-stage] [--with-rig] [--max-models 255] [--morph-motion]
+                   [--no-stage] [--with-rig] [--max-models 255]
 """
 import os, sys, math, struct, argparse, csv
 import numpy as np
@@ -115,53 +106,6 @@ def quat_from_matrix(R):
     q = np.array(q); return q / np.linalg.norm(q)
 
 
-# ------------------------------------------------------------------ motion (.vmd)
-def sjis(s, n):
-    b = s.encode('shift_jis', 'replace')[:n]
-    return b + b'\0' * (n - len(b))
-
-
-def write_vmd_file(path, model_name, bone, morphs):
-    """A one-frame VMD: bone keys (bone index or name, frame, t, q) and morph keys (name, frame, weight)."""
-    bone = [(inst['info']['bones'][bn][0] if inst['info']['bones'] else 'center', fr, t, q)
-            for inst, bn, fr, t, q in bone]
-    interp = bytes([20, 20, 0, 0, 20, 20, 20, 20, 107, 107, 107, 107, 107, 107, 107, 107] * 4)
-    with open(path, 'wb') as fp:
-        fp.write(sjis('Vocaloid Motion Data 0002', 30)); fp.write(sjis(model_name, 20))
-        fp.write(struct.pack('<I', len(bone)))
-        for name, fr, tt, qq in bone:
-            fp.write(sjis(name, 15))
-            fp.write(struct.pack('<I3f4f', fr, *tt, *qq)); fp.write(interp)
-        fp.write(struct.pack('<I', len(morphs)))
-        for mn, fr, wgt in morphs:
-            fp.write(sjis(mn, 15)); fp.write(struct.pack('<If', fr, wgt))
-        fp.write(struct.pack('<III', 0, 0, 0))   # camera, light, self-shadow
-    return len(morphs)
-
-
-def write_morph_vmd(path, model_name, inst):
-    """One-model VMD: the placement carried by a morph weight instead of the bone pose.
-
-    Bone keys hold what a vertex morph cannot (rotation, scale) plus the pivot correction;
-    the morph key is the placement itself, at weight 1 from frame 0.
-    """
-    pose = inst.get('bone_pose', {})
-    t, q = pose.get(0, ((0, 0, 0), (0, 0, 0, 1)))
-    # only a morph on the placed model itself can be keyed here; a rig morph belongs to the rig
-    morphs = [(inst['morph'], 0, 1.0)] if inst.get('morph') and inst.get('morph_source') == 'model' else []
-    return write_vmd_file(path, model_name, [(inst, 0, 0, t, q)], morphs)
-
-
-def write_rig_vmd(path, model_name, inst, morphs):
-    """One VMD for the whole rig: every transform morph keyed at weight 1, root bone at rest.
-
-    Applied to the rig model (scene.pmx) in MMD, the rig's helper vertices move to the scene
-    positions, so the placements sit in the rig itself rather than on each placed model.
-    """
-    t, q = inst.get('bone_pose', {}).get(0, ((0, 0, 0), (0, 0, 0, 1)))
-    return write_vmd_file(path, model_name, [(inst, 0, 0, t, q)], [(mn, 0, 1.0) for mn in morphs])
-
-
 # ------------------------------------------------------------------ document
 def write_model(w, idx, inst):
     info = inst['info']; nb = len(info['bones']); nm = len(info['morphs'])
@@ -242,12 +186,8 @@ def write_pmm(path, instances, camera, light):
     return len(w.b)
 
 
-def build(scene_path, pkg, out_pmm, root=None, scale=0.125, stage=True, with_rig=False, max_models=255,
-          morph_motion=False, morph_source=None):
-    """morph_source: 'rig' (default for --morph-motion) moves the scene rig's transform morphs; 'model'
-    moves a morph on the placed models themselves (stub in code: those models get no motion)."""
-    rig_dir = os.path.join(os.path.dirname(os.path.abspath(out_pmm)) or '.', '_scene_rig')
-    rows, _ = scene2pmx.convert(scene_path, rig_dir, scale, 'scene', pkg, transform_morphs=morph_motion)
+def build(scene_path, pkg, out_pmm, root=None, scale=0.125, stage=True, with_rig=False, max_models=255):
+    rows, _ = scene2pmx.convert(scene_path, '/tmp/_scene2pmm_rig', scale, 'scene', pkg)
     out_dir = os.path.dirname(os.path.abspath(out_pmm))
 
     def model_path(rel):
@@ -263,24 +203,15 @@ def build(scene_path, pkg, out_pmm, root=None, scale=0.125, stage=True, with_rig
         return cache[rel]
 
     instances = []
-    def add(rel, label, label_en, pos=(0, 0, 0), rot=(0, 0, 0), scl=(1, 1, 1), morph=None, bone_pos=None,
-            source=None):
-        """One placed model.  morph = the rig's transform morph carrying this placement;
-        bone_pos = where the morph puts the object's origin (its MMD position), used for the
-        pivot correction and the rotation/scale keys when the morph does the translating."""
+    def add(rel, label, label_en, pos=(0, 0, 0), rot=(0, 0, 0), scl=(1, 1, 1)):
         inf = info(rel)
         R = S @ scene2pmx.rot_matrix(rot) @ S
         T = S @ np.asarray(pos, float) * scale
         p0 = inf['bones'][0][1] if inf['bones'] else np.zeros(3)
         t = T + R @ p0 - p0                   # bone 0 rotates about its rest position
-        if morph:
-            # the rig's helper vertex already translates by T, so the bone must not add T again:
-            # it only rotates the model about its rest position, and MMD applies that rotation
-            # about p0, which keeps the origin where the morph put it
-            t = R @ p0 - p0
         pose = {0: (tuple(t), tuple(quat_from_matrix(R)))}
         instances.append(dict(name=label, name_en=label_en, path=model_path(rel), info=inf, bone_pose=pose,
-                              draw_order=len(instances), scale=scl, morph=morph, morph_source=source))
+                              draw_order=len(instances), scale=scl))
 
     if stage:
         for rel in ('sky/sky.pmx', 'map/map.pmx', 'sea/sea.pmx', 'seaindirect/seaindirect.pmx'):
@@ -297,28 +228,15 @@ def build(scene_path, pkg, out_pmm, root=None, scale=0.125, stage=True, with_rig
                               bone_pose={}, draw_order=0, scale=(1, 1, 1)))
         for k, inst in enumerate(instances):
             inst['draw_order'] = k
-    rig_pmx = os.path.join(pkg, 'scene/scene.pmx')
-    if morph_motion:
-        # the rig itself has to be in the project: its helper vertices carry the translations
-        rig_rel = os.path.join(rig_dir, 'scene.pmx').replace(os.sep, '/')
-        add(rig_rel, 'scene', 'scene')
-        inst_rig = instances[-1]
-        rig_morphs = set(inst_rig['info']['morphs'])
-    elif with_rig and os.path.exists(rig_pmx):
+    if with_rig and os.path.exists(os.path.join(pkg, 'scene/scene.pmx')):
         add('scene/scene.pmx', 'scene', 'scene')
     skipped = 0
-    morph_placed = 0
     for r in rows:
         if not r['converted_model']:
             continue
         if len(instances) >= max_models:
             skipped += 1; continue
-        mm = S @ np.asarray(r['pos'], float) * scale if morph_motion else None
-        mname = r['bone'] if morph_motion and r['bone'] in rig_morphs else None
-        if mname:
-            morph_placed += 1
-        add(r['converted_model'], r['desc'] or r['type'], r['type'], r['pos'], r['rot'], r['scale'],
-            morph=mname, bone_pos=mm, source='rig' if mname else None)
+        add(r['converted_model'], r['desc'] or r['type'], r['type'], r['pos'], r['rot'], r['scale'])
     # light from the game's object sun (scene.bin), MMD light direction points from the light
     sun = np.array([200000.0, 500000.0, -200000.0]); direction = -sun / np.linalg.norm(sun)
     light = dict(color=(154 / 255,) * 3, direction=tuple(direction))
@@ -328,33 +246,11 @@ def build(scene_path, pkg, out_pmm, root=None, scale=0.125, stage=True, with_rig
                   position=tuple(la + np.array([0, 0, -120.0])))
     size = write_pmm(out_pmm, instances, camera, light)
     nonunit = sum(1 for i in instances if any(abs(s - 1) > 1e-3 for s in i['scale']))
-    extra = ''
-    if morph_motion:
-        # per-model motions beside the .pmm: <pmm>_motion/NN_<model>.vmd, morph weight = placement
-        mdir = os.path.splitext(out_pmm)[0] + '_motion'
-        os.makedirs(mdir, exist_ok=True)
-        vmd_rows = []
-        for inst in instances:
-            if not inst.get('morph'):
-                continue
-            fn = '%02d_%s.vmd' % (inst['draw_order'], ''.join(c if c not in '\\/:*?\"<>|' else '_' for c in inst['name'])[:40])
-            if write_morph_vmd(os.path.join(mdir, fn), inst['name'], inst):
-                vmd_rows.append((inst['name'], inst['morph'], fn))
-        extra = '; %d models placed by morph (%s)' % (morph_placed, mdir)
-        if morph_motion == 'rig':
-            rig_vmd = os.path.join(mdir, '00_scene_rig.vmd')
-            nrig = write_rig_vmd(rig_vmd, 'scene', inst_rig, sorted(rig_morphs))
-            vmd_rows.insert(0, ('scene', '* (%d rig morphs)' % nrig, os.path.basename(rig_vmd)))
-            extra += '; rig motion %s (%d morph keys)' % (rig_vmd, nrig)
-        with open(os.path.splitext(out_pmm)[0] + '_motion.csv', 'w', encoding='utf-8-sig', newline='') as fp:
-            wr = csv.writer(fp)
-            wr.writerow(['model', 'morph', 'vmd'])
-            wr.writerows(vmd_rows)
-    print('%s: %d models placed (%d stage), %d bytes -> %s%s%s%s' % (
+    print('%s: %d models placed (%d stage), %d bytes -> %s%s%s' % (
         os.path.basename(scene_path), len(instances), sum(1 for i in instances if i['path'].split('\\')[-1] in
         ('sky.pmx', 'sun.pmx', 'map.pmx', 'sea.pmx', 'seaindirect.pmx')), size, out_pmm,
         '; %d placements over the %d-model limit skipped' % (skipped, max_models) if skipped else '',
-        '; %d objects have non-unit scale (not representable on bones)' % nonunit if nonunit else '', extra))
+        '; %d objects have non-unit scale (not representable on bones)' % nonunit if nonunit else ''))
     return instances
 
 
@@ -365,10 +261,5 @@ if __name__ == '__main__':
     ap.add_argument('--scale', type=float, default=0.125)
     ap.add_argument('--no-stage', action='store_true'); ap.add_argument('--with-rig', action='store_true')
     ap.add_argument('--max-models', type=int, default=255)
-    ap.add_argument('--morph-motion', nargs='?', const='rig', choices=('rig', 'model'), default=False,
-                    metavar='TARGET',
-                    help='place models through morph weights instead of bone poses: TARGET=rig (default) also writes '
-                         'one VMD for the whole rig (all transform morphs), TARGET=model keys a morph on the placed '
-                         'models themselves; either way one .vmd per model is written beside the .pmm')
     a = ap.parse_args()
-    build(a.scene, a.package, a.pmm, a.root, a.scale, not a.no_stage, a.with_rig, a.max_models, a.morph_motion)
+    build(a.scene, a.package, a.pmm, a.root, a.scale, not a.no_stage, a.with_rig, a.max_models)

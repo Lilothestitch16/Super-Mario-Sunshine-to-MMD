@@ -66,15 +66,7 @@ def write_pmx(path, model):
         w.p('8f', *pos[i], *nrm[i], *uv[i])
         for k in range(nadd):
             w.p('4f', *add[k][i])
-        sk = V['skin'][i] if 'skin' in V else None
-        if sk is not None and len(sk) > 2:      # BDEF4
-            sk = (sk + [(0, 0.0)] * 4)[:4]
-            w.p('B', 2)
-            for b_, _ in sk: w.idx(bs, int(b_))
-            for _, wt in sk: w.p('f', float(wt))
-        elif sk is not None and len(sk) == 2:   # BDEF2
-            w.p('B', 1); w.idx(bs, int(sk[0][0])); w.idx(bs, int(sk[1][0])); w.p('f', float(sk[0][1]))
-        elif 'bone2' in V and V['bone2'][i] >= 0 and V['weight'][i] < 1.0:
+        if 'bone2' in V and V['bone2'][i] >= 0 and V['weight'][i] < 1.0:
             w.p('B', 1); w.idx(bs, int(bone[i])); w.idx(bs, int(V['bone2'][i])); w.p('f', float(V['weight'][i]))
         else:
             w.p('B', 0); w.idx(bs, int(bone[i]))
@@ -93,7 +85,10 @@ def write_pmx(path, model):
         # 0x02 = MMD ground shadow: always off (stage geometry and props shouldn't cast it)
         w.p('B', m['flags'] & ~0x02); w.p('4f', 0, 0, 0, 1); w.p('f', 0.0)
         w.idx(ts, m['tex']); w.idx(ts, -1); w.p('B', 0)
-        w.p('B', 1); w.p('B', 0)  # shared toon 0 (toon01)
+        if m.get('toon') is not None:          # individual toon (white for game-unlit materials)
+            w.p('B', 0); w.idx(ts, m['toon'])
+        else:
+            w.p('B', 1); w.p('B', 0)  # shared toon 0 (toon01)
         w.s(m['memo']); w.p('i', m['nidx'])
     w.p('i', len(bones))
     for bi, bo in enumerate(bones):
@@ -113,7 +108,7 @@ def write_pmx(path, model):
         # read the morph weight through CONTROLOBJECT for things PMX can't express
         if mo.get('type', 8) == 1:      # vertex morph
             w.s(mo['name']); w.s(mo.get('name_en', mo['name'])); w.p('B', mo.get('panel', 4)); w.p('B', 1)
-            w.p('i', len(mo['offsets']))       # count before the offsets (PMX 2.0 layout)
+            w.p('i', len(mo['offsets']))
             vfmt = {1: 'B', 2: 'H', 4: 'i'}[vs]
             for vi, dv in mo['offsets']:
                 w.p(vfmt, int(vi)); w.p('3f', *dv)
@@ -202,12 +197,11 @@ def bake_channels(bmd, V, shape_material, sun_dir=SUN_DIR_GAME, sun_color=SUN_CO
                 else:
                     att = np.ones_like(d)   # spot/none: the sun is effectively at infinity
                 # light slots: 0 = sun, 1 = sub-sun (black in scene.bin), 2 = specular sun
-                # Slots 0 and 2 are both the sun (2 only differs by its specular attenuation, which
-                # is already in `att` for SPEC channels). Summing both doubled the diffuse term and
-                # blew the baked lighting out, so the sun is applied once if either is enabled.
+                slots = [(0, sun_color), (2, sun_color)]
                 diff = np.zeros((len(vid), 1 if ci % 2 else 3))
-                if ch['litmask'] & 0b101:
-                    diff += (d * att)[:, None] * (sun_color[comp] if not ci % 2 else np.ones(1))
+                for slot, col in slots:
+                    if ch['litmask'] & (1 << slot):
+                        diff += (d * att)[:, None] * (col[comp] if not ci % 2 else np.ones(1))
                 val = mat * np.clip(amb + diff, 0, 1)
             else:
                 val = mat
@@ -216,32 +210,112 @@ def bake_channels(bmd, V, shape_material, sun_dir=SUN_DIR_GAME, sun_color=SUN_CO
     return np.clip(ch0, 0, 1), np.clip(ch1, 0, 1)
 
 
-def smooth_normals(pos, nrm, crease_deg=60.0):
-    """Average normals of vertices that share a position (UV/colour seams) when they are within
-    the crease angle, so shading is continuous across seams but hard edges stay hard."""
-    cos_c = math.cos(math.radians(crease_deg))
-    key = np.round(pos / 1e-4).astype(np.int64)
-    groups = {}
-    for i, k in enumerate(map(tuple, key)):
-        groups.setdefault(k, []).append(i)
-    out = nrm.copy()
-    for ids in groups.values():
-        if len(ids) < 2: continue
-        n = nrm[ids]; dots = n @ n.T
-        for a, i in enumerate(ids):
-            m = n[dots[a] >= cos_c].sum(0); L = np.linalg.norm(m)
-            if L > 1e-9: out[i] = m / L
-    return out
+def _vertex_matrix(bmd, drw):
+    """GX position matrix of a DRW1 entry and the PMX bone that should own the vertex.
+    Rigid entries: the joint's world matrix (vertex stored in joint space).
+    Envelope entries: sum(w_i * JointWorld_i * InvBind_i) (vertex stored in bind-pose model space)."""
+    weighted, ji = bmd.drw[drw]
+    if not weighted:
+        return bmd.joint_world[ji], ji
+    env = bmd.evp[ji]
+    M = np.zeros((4, 4))
+    for j, w in env:
+        M += w * (bmd.joint_world[j] @ bmd.evp_ibm.get(j, np.eye(4)))
+    return M, max(env, key=lambda t: t[1])[0]
 
 
-def build_geometry(bmd, scale, normals='authored'):
+def normal_matrix(M3):
+    """GX lights with the inverse-transpose of the position matrix (J3D's normal matrix)."""
+    return np.linalg.inv(M3).T
+
+
+def smooth_normals(pos, tris, crease_deg=60.0, fixed=None, fixed_nrm=None, eps=1e-4):
+    """Smooth vertex normals for geometry the BMD gives no normals for.
+    Faces around each welded position (UV / colour / shape seams ignored) are grouped into
+    smoothing clusters: two faces join when they meet at less than crease_deg (transitively).
+    Every vertex of a cluster gets the same angle-weighted normal, so coincident vertices never
+    disagree.  If a cluster touches vertices with BMD normals (fixed), it adopts their average,
+    so generated and game normals meet without a seam."""
+    a, b, c = pos[tris[:, 0]], pos[tris[:, 1]], pos[tris[:, 2]]
+    fn = np.cross(b - a, c - a)          # front-facing for PMX clockwise-front
+    fl = np.linalg.norm(fn, axis=1); ok = fl > 1e-12
+    fu = np.zeros_like(fn); fu[ok] = fn[ok] / fl[ok, None]
+
+    def ang(p, q, r):
+        u = q - p; v = r - p
+        cu = np.einsum('ij,ij->i', u, v) / np.maximum(np.linalg.norm(u, axis=1) * np.linalg.norm(v, axis=1), 1e-20)
+        return np.arccos(np.clip(cu, -1, 1))
+    w = np.stack([ang(a, b, c), ang(b, c, a), ang(c, a, b)], 1) * ok[:, None]
+    key = np.round(pos / eps).astype(np.int64)
+    _, wid = np.unique(key, axis=0, return_inverse=True); wid = wid.ravel()
+    cv = tris.ravel(); cf = np.repeat(np.arange(len(tris)), 3); cw = w.ravel()
+    cok = cw > 0
+    cv, cf, cw = cv[cok], cf[cok], cw[cok]
+    cn = fu[cf]
+    cwid = wid[cv]
+    order = np.argsort(cwid, kind='stable')
+    bounds = np.flatnonzero(np.diff(cwid[order])) + 1
+    cosc = np.cos(np.radians(min(crease_deg, 180.0)))
+    if fixed is None:
+        fixed = np.zeros(len(pos), bool)
+    out = np.zeros_like(pos)
+    vote = {}   # vertex -> (best weight, normal)
+    corner_n = np.zeros((len(tris) * 3, 3))      # cluster normal of every triangle corner
+    corner_idx = np.flatnonzero(cok)
+    for grp in np.split(order, bounds):
+        k = len(grp)
+        # union-find over the corners at this position
+        par = list(range(k))
+
+        def find(x):
+            while par[x] != x:
+                par[x] = par[par[x]]; x = par[x]
+            return x
+        if crease_deg >= 180:
+            lab = np.zeros(k, int)
+        else:
+            G = cn[grp] @ cn[grp].T >= cosc
+            ii, jj = np.nonzero(np.triu(G, 1))
+            for i, j in zip(ii, jj):
+                ri, rj = find(i), find(j)
+                if ri != rj:
+                    par[ri] = rj
+            lab = np.array([find(i) for i in range(k)])
+        for L in np.unique(lab):
+            sel = grp[lab == L]
+            n = (cn[sel] * cw[sel, None]).sum(0)
+            fv = cv[sel][fixed[cv[sel]]]
+            if len(fv) and fixed_nrm is not None:
+                n = fixed_nrm[fv].sum(0)          # meet the game's own normals seamlessly
+            ln = np.linalg.norm(n)
+            if ln < 1e-20:
+                continue
+            n = n / ln
+            corner_n[corner_idx[sel]] = n
+            # a vertex whose corners fall in several clusters takes the heaviest one
+            for v in np.unique(cv[sel]):
+                wv = cw[sel][cv[sel] == v].sum()
+                if wv > vote.get(v, (-1, None))[0]:
+                    vote[v] = (wv, n)
+    for v, (_, n) in vote.items():
+        out[v] = n
+    bad = np.linalg.norm(out, axis=1) < 1e-20
+    out[bad] = (0, 1, 0)                       # only on degenerate triangles: point up
+    return out, corner_n
+
+
+def build_geometry(bmd, scale, normalize_normals=False, smooth_angle=60.0):
+    """Vertices per (shape, attribute indices, matrix).  Normals are the BMD's own VTX1 normals,
+    decoded exactly as the GX hardware does, transformed by the inverse-transpose of the vertex
+    matrix and mirrored into MMD space.  Their length is kept (GX does not renormalise), unless
+    normalize_normals.  Models without a normal stream get smooth face normals (flagged)."""
     vtx = bmd.vtx
     P = vtx[9]; N = vtx.get(10); C0 = vtx.get(11); C1 = vtx.get(12)
     T = [vtx.get(13 + i) for i in range(8)]
     keymap = {}
-    pos, nrm, uv, uv1, clr0, clr1, bone, has_n, vshape = [], [], [], [], [], [], [], [], []
-    skins = []
+    pos, nrm, uv, uv1, clr0, clr1, bone, has_n, vshape, nidx = [], [], [], [], [], [], [], [], [], []
     shape_tris = {}
+    mcache = {}
     for si, sh in enumerate(bmd.shapes):
         tris = []
         cur = [0] * 10
@@ -254,45 +328,26 @@ def build_geometry(bmd, scale, normals='authored'):
                 for v in verts:
                     mslot = v.get(0, 0) // 3
                     drw = cur[mslot]
-                    weighted, ji = bmd.drw[drw]
-                    skin = None
-                    if weighted:
-                        # Envelope (skinned) vertex: keep every influence (up to 4 -> PMX BDEF4).
-                        # In the bind pose joint_world * inverseBind = identity, so the rest
-                        # position / normal are the raw model-space P / N (no joint matrix).
-                        inf = sorted(bmd.evp[ji], key=lambda t: -t[1])[:4]
-                        tw = sum(x[1] for x in inf) or 1.0
-                        skin = [(int(j_), float(w_) / tw) for j_, w_ in inf]
-                        ji = skin[0][0]
+                    if drw not in mcache:
+                        M, ji = _vertex_matrix(bmd, drw)
+                        mcache[drw] = (M, normal_matrix(M[:3, :3]), ji)
+                    M, NM, ji = mcache[drw]
                     key = (si, v[9], v.get(10, -1), v.get(11, -1), v.get(12, -1),
-                           v.get(13, -1), v.get(14, -1), v.get(15, -1), ji,
-                           tuple(skin) if skin else None)   # per shape: baked lighting is per material
+                           v.get(13, -1), v.get(14, -1), v.get(15, -1), drw)   # per shape: baked lighting is per material
                     vi = keymap.get(key)
                     if vi is None:
                         vi = len(pos); keymap[key] = vi
-                        M = np.eye(4) if skin else bmd.joint_world[ji]
                         p = M @ np.r_[P[v[9]], 1.0]
-                        pos.append(p[:3]); skins.append(skin or [(int(ji), 1.0)])
+                        pos.append(p[:3])
                         if N is not None and 10 in v:
-                            # Normals are covectors: under a joint transform they must
-                            # use the inverse-transpose of the linear transform.  Using
-                            # the position matrix directly only works for rigid/uniform
-                            # scale and produces incorrect PMX lighting for scaled joints.
-                            linear = M[:3, :3]
-                            try:
-                                normal_matrix = np.linalg.inv(linear).T
-                            except np.linalg.LinAlgError:
-                                # Degenerate bind transforms can occur in game assets.
-                                normal_matrix = np.linalg.pinv(linear).T
-                            nn = normal_matrix @ np.asarray(N[v[10]], dtype=float)
-                            nn_len = np.linalg.norm(nn)
-                            if np.isfinite(nn_len) and nn_len > 1e-12:
-                                nn = nn / nn_len
-                                nrm.append(nn); has_n.append(True)
-                            else:
-                                nrm.append(np.zeros(3)); has_n.append(False)
+                            n0 = N[v[10]]
+                            nn = NM @ n0
+                            ln = np.linalg.norm(nn)
+                            if ln > 0:
+                                nn = nn * (np.linalg.norm(n0) / ln)   # direction from the normal matrix, GX length kept
+                            nrm.append(nn); has_n.append(True); nidx.append(v[10])
                         else:
-                            nrm.append(np.zeros(3)); has_n.append(False)
+                            nrm.append(np.zeros(3)); has_n.append(False); nidx.append(-1)
                         uv.append(T[0][v[13]] if 13 in v else (0, 0))
                         t1 = T[1][v[14]] if 14 in v else (0, 0)
                         t2 = T[2][v[15]] if 15 in v else (0, 0)
@@ -324,41 +379,58 @@ def build_geometry(bmd, scale, normals='authored'):
         print('  winding check: %.1f%% of normals agree with CCW-right-handed cross' % (agree * 100))
     if flip:
         shape_tris = {k: [(a, c, b) for a, b, c in v] for k, v in shape_tris.items()}
-    # fill missing normals with smooth face normals
+    # Shapes without a VTX1 normal stream (the game never lights them): smooth normals welded by
+    # position across UV / colour / shape seams, angle-weighted, with a crease angle.
     if not has_n.all():
-        acc = np.zeros_like(pos)
         tt = np.array([t for ts in shape_tris.values() for t in ts])
-        a, b, c = pos[tt[:, 0]], pos[tt[:, 1]], pos[tt[:, 2]]
-        fn = np.cross(b - a, c - a)  # front-facing normal for CW-front left-handed
-        for k in range(3):
-            np.add.at(acc, tt[:, k], fn)
-        l = np.linalg.norm(acc, axis=1, keepdims=True)
-        # Vertices shared by opposing faces (double-sided planes) sum to ~0; fall back to
-        # the normal of the first incident face so no vertex ends up with a zero normal.
-        weak = (l[:, 0] < 1e-9 * max(l.max(), 1e-12)) & ~has_n
-        if weak.any():
-            first = np.zeros_like(pos); seen = np.zeros(len(pos), bool)
-            for k in range(3):
-                vi = tt[:, k]; new = ~seen[vi]
-                first[vi[new]] = fn[new]; seen[vi[new]] = True
-            acc[weak] = first[weak]; l = np.linalg.norm(acc, axis=1, keepdims=True)
-        l[l == 0] = 1
-        nrm[~has_n] = (acc / l)[~has_n]
-    l = np.linalg.norm(nrm, axis=1, keepdims=True); l[l == 0] = 1
-    nrm = nrm / l
-    if normals == 'smooth':
-        nrm = smooth_normals(pos, nrm)
-    elif normals == 'flat':
-        tt = np.array([t for ts in shape_tris.values() for t in ts])
-        nrm = nrm.copy()   # per-vertex normals can't be flat when shared; weld-split is not done, use face of first use
-        a, b, c = pos[tt[:, 0]], pos[tt[:, 1]], pos[tt[:, 2]]
-        fn = np.cross(b - a, c - a); fn /= np.maximum(np.linalg.norm(fn, axis=1, keepdims=True), 1e-12)
-        done = np.zeros(len(pos), bool)
-        for k in range(3):
-            vi = tt[:, k]; new = ~done[vi]; nrm[vi[new]] = fn[new]; done[vi[new]] = True
+        fn_ = nrm / np.maximum(np.linalg.norm(nrm, axis=1, keepdims=True), 1e-20)
+        sn, corner_n = smooth_normals(pos, tt, smooth_angle, fixed=has_n, fixed_nrm=fn_)
+        nrm[~has_n] = sn[~has_n]
+        # a generated-normal vertex that sits on a crease (its triangles fall in different smoothing
+        # clusters) is split into one copy per cluster, so both sides keep their own smooth normal
+        extra = {}
+        cv = tt.ravel()
+        newtris = tt.copy().ravel()
+        nsplit = 0
+        for ci in range(len(cv)):
+            v = cv[ci]
+            if has_n[v]:
+                continue
+            cn_ = corner_n[ci]
+            if not cn_.any() or np.abs(cn_ - nrm[v]).max() < 1e-6:
+                continue
+            k = (v, tuple(np.round(cn_, 6)))
+            if k not in extra:
+                extra[k] = len(pos) + len(extra); nsplit += 1
+            newtris[ci] = extra[k]
+        if extra:
+            src = np.array([k[0] for k in sorted(extra, key=extra.get)])
+            newn = np.array([k[1] for k in sorted(extra, key=extra.get)])
+            pos = np.vstack([pos, pos[src]]); nrm = np.vstack([nrm, newn]); has_n = np.r_[has_n, has_n[src]]
+            uv = list(uv) + [uv[i] for i in src]; uv1 = list(uv1) + [uv1[i] for i in src]
+            clr0 = list(clr0) + [clr0[i] for i in src]; clr1 = list(clr1) + [clr1[i] for i in src]
+            bone = list(bone) + [bone[i] for i in src]; vshape = list(vshape) + [vshape[i] for i in src]
+            nidx = list(nidx) + [nidx[i] for i in src]
+            newtris = newtris.reshape(-1, 3)
+            k = 0
+            for si in shape_tris:          # same order as tt
+                m = len(shape_tris[si])
+                shape_tris[si] = [tuple(int(x) for x in t) for t in newtris[k:k + m]]
+                k += m
+            print('  normals: %d vertices split along creases of the generated smooth normals' % nsplit)
+    if has_n.any():
+        L = np.linalg.norm(nrm[has_n], axis=1)
+        print('  normals: %d/%d vertices use the BMD normals (VTX1 %s), length %.4f..%.4f%s; rest smooth-generated (crease %g deg)' % (
+            has_n.sum(), len(has_n), bmd.vtx_formats.get(10), L.min(), L.max(),
+            ', renormalised' if normalize_normals else '', smooth_angle))
+    else:
+        print('  normals: BMD has no normal stream; smooth normals generated (welded, crease %g deg)' % smooth_angle)
+    if normalize_normals:
+        l = np.linalg.norm(nrm, axis=1, keepdims=True); l[l == 0] = 1
+        nrm = nrm / l
     return dict(pos=pos, nrm=nrm, uv=np.array(uv, float), uv1=np.array(uv1, float),
-                clr0=np.array(clr0, float), clr1=np.array(clr1, float), bone=np.array(bone), shape=np.array(vshape), skin=skins,
-                has_clr1=12 in vtx), shape_tris
+                clr0=np.array(clr0, float), clr1=np.array(clr1, float), bone=np.array(bone), shape=np.array(vshape),
+                has_n=has_n, nidx=np.array(nidx), has_clr1=12 in vtx), shape_tris
 
 
 # ======================================================================= TEV -> HLSL
@@ -462,14 +534,15 @@ def safe_ident(s):
 
 
 class MatGen:
-    def __init__(self, bmd, mi, pmx_index, tex_files, anims=None, kalpha_morphs=()):
+    def __init__(self, bmd, mi, pmx_index, tex_files, anims=None, kalpha_morphs=(), prefix=None, bb=None):
         self.kalpha_morphs = [(k, n) for k, n in kalpha_morphs if uses_konst_alpha(bmd.materials[mi], k)]
         self.anims = anims or {}   # texmtx index -> BTK anim
         self.uses_scene = False
         self.anim_duration = 0
         self.bmd = bmd; self.m = bmd.materials[mi]; self.mi = mi
         self.pmx_index = pmx_index; self.tex_files = tex_files
-        self.P = 'M%02d_' % mi
+        self.P = prefix or 'M%02d_' % mi
+        self.bb = bb      # dict(bone=PMX bone name, macro=SMS_BB_<bone>, rest=3x3 joint axes, game=str)
         self.notes = []
 
     # ---------------------------------------------------------------- texgen
@@ -756,10 +829,28 @@ class MatGen:
             L.append('    ADDRESSU = %s; ADDRESSV = %s;' % (WRAP[min(t['wrap_s'], 2)], WRAP[min(t['wrap_t'], 2)]))
             L.append('};')
         L.append('')
+        bbcall = []
+        if self.bb:
+            bb = self.bb
+            L.append('// ---- bone "%s" (game billboard: %s).  Billboard settings: %s' % (bb['bone'], bb['game'], bb['file']))
+            L.append('// The first bone in this chain whose setting is not Off billboards this material.')
+            seen = {}
+            for mc, bname, rest in bb['chain']:
+                if bname not in seen:
+                    k = len(seen); seen[bname] = k
+                    L.append('float4x4 %sBone%d : CONTROLOBJECT < string name = "(self)"; string item = "%s"; >;' % (P, k, bname))
+                    L.append('static const float3x3 %sBoneRest%d = { %s, %s, %s };' % (P, k, fv(rest[0]), fv(rest[1]), fv(rest[2])))
+            L.append('')
+            for n_, (mc, bname, rest) in enumerate(bb['chain']):
+                k = seen[bname]
+                bbcall.append('#%s %s != SMS_BB_OFF' % ('if' if n_ == 0 else 'elif', mc))
+                bbcall.append('    SMS_Billboard(%s, %sBone%d, %sBoneRest%d, In.Pos, In.Normal);' % (mc, P, k, P, k))
+            bbcall.append('#endif')
         # vertex shader
         L.append('SMS_VSOUT %sVS(SMS_VSIN In)' % P)
         L.append('{')
         L.append('    SMS_VSOUT Out = (SMS_VSOUT)0;')
+        L += bbcall
         L.append('    Out.Pos = mul(In.Pos, WorldViewProjMatrix);')
         L.append('    Out.WPos = mul(In.Pos, WorldMatrix).xyz;')
         L.append('    Out.ScrPos = Out.Pos;')
@@ -823,6 +914,26 @@ class MatGen:
             L.append('        PixelShader  = compile ps_3_0 %sPS();' % P)
             L.append('    }')
             L.append('}')
+        # self-shadow caster: same as MMD's default, but follows the billboard
+        L.append('SMS_ZOUT %sZVS(SMS_VSIN In)' % P)
+        L.append('{')
+        L.append('    SMS_ZOUT Out;')
+        L += bbcall
+        L.append('    Out.Pos = mul(In.Pos, SMS_LightWVP); Out.Sh = Out.Pos;')
+        L.append('    return Out;')
+        L.append('}')
+        L.append('technique %sTec_zplot < string MMDPass = "zplot";' % P)
+        L.append('#ifdef SMS_COMBINED')
+        L.append('    string Subset = "%d";' % self.pmx_index)
+        L.append('#endif')
+        L.append('> {')
+        L.append('    pass ZValuePlot {')
+        L.append('        AlphaBlendEnable = FALSE;')
+        L.append('        CullMode = %s;' % ['NONE', 'SMS_CULL_FRONT', 'SMS_CULL_BACK', 'NONE'][m['cull']])
+        L.append('        VertexShader = compile vs_3_0 %sZVS();' % P)
+        L.append('        PixelShader  = compile ps_3_0 SMS_ZPS();')
+        L.append('    }')
+        L.append('}')
         return '\n'.join(L) + '\n', used
 
 
@@ -905,10 +1016,19 @@ float4 SMS_VertexColor(float4 c)
 
 float SMS_SpecShininess < string UIName = "Specular shininess (live)"; string UIWidget = "Slider"; float UIMin = 1; float UIMax = 64; > = 16.0;
 
+// ---- normals: the PMX carries the BMD's own normals exactly as the GX hardware decodes them.
+// GX does not renormalise normals, so neither do we (a uniform world scale is divided out).
+bool SMS_NormalizeNormals < string UIName = "Renormalize normals (non-GX)"; > = false;
+float3 SMS_GXNormal(float3 n, float3x3 m)
+{
+    float3 N = mul(n, m) / length(m[0]);
+    return SMS_NormalizeNormals ? normalize(N) : N;
+}
+
 // GX diffuse function: 0 = NONE, 1 = SIGN, 2 = CLAMP. Single directional MMD light.
 float3 SMS_Light(int diffuseFn, float3 n, float4 pos)
 {
-    float3 N = normalize(mul(n, (float3x3)WorldMatrix));
+    float3 N = SMS_GXNormal(n, (float3x3)WorldMatrix);
     float d = dot(N, -LightDirection);
     if (diffuseFn == 2) d = saturate(d);
     if (diffuseFn == 0) d = 1.0;
@@ -918,7 +1038,7 @@ float3 SMS_Light(int diffuseFn, float3 n, float4 pos)
 // GX_AF_SPEC light (GXInitLightShininess): N.H with the real camera, x^2 / (s/2 + (1 - s/2) x^2)
 float3 SMS_LightSpec(int diffuseFn, float3 n, float4 pos)
 {
-    float3 N = normalize(mul(n, (float3x3)WorldMatrix));
+    float3 N = SMS_GXNormal(n, (float3x3)WorldMatrix);
     float3 L = -LightDirection;
     float3 E = normalize(CameraPosition - mul(pos, WorldMatrix).xyz);
     float3 H = normalize(L + E);
@@ -963,7 +1083,7 @@ void SMS_SRT(float2 s, float r, float2 t, float2 c, out float3 row0, out float3 
 // J3D env-map texgen: view-space normal -> [0,1]
 float2 SMS_EnvMapUV(float3 n)
 {
-    float3 N = normalize(mul(n, (float3x3)WorldViewMatrix));
+    float3 N = SMS_GXNormal(n, (float3x3)WorldViewMatrix);
     return N.xy * float2(0.5, -0.5) + 0.5;
 }
 
@@ -1023,14 +1143,100 @@ float4 SMS_Output(float4 c)
     return c;
 }
 
-// Stages have no MMD edge outline or ground shadow; keep default zplot (self-shadow caster).
+// ===================================================================
+// Bone billboard settings (BrawlCrate-style), applied in the vertex shader.
+// Each PMX material belongs to one bone; its mode comes from fx/sub/<model>_billboard.fxsub.
+//   Off                 : normal skinned bone
+//   Standard            : bone XY plane parallel to the screen, bone Y = screen up   (J3D SHP1 type 1)
+//   StandardPerspective : faces the camera position instead of the view plane
+//   Rotation            : parallel to the screen, keeps the bone's roll (bone Y projected on screen)
+//   RotationPerspective : Rotation, facing the camera position
+//   Y                   : turns about the bone's Y axis only, toward the view direction (J3D SHP1 type 2)
+//   YPerspective        : Y, turning toward the camera position
+// Vertices keep their joint-space coordinates (incl. scale), as J3DCalcBBoardMtx does.
+// ===================================================================
+#define SMS_BB_OFF                  0
+#define SMS_BB_STANDARD             1
+#define SMS_BB_STANDARD_PERSPECTIVE 2
+#define SMS_BB_ROTATION             3
+#define SMS_BB_ROTATION_PERSPECTIVE 4
+#define SMS_BB_Y                    5
+#define SMS_BB_Y_PERSPECTIVE        6
+
+// bone : CONTROLOBJECT matrix of the bone (posed, world).  rest : joint axes (rows) at rest, MMD space.
+void SMS_Billboard(int mode, float4x4 bone, float3x3 rest, inout float4 pos, inout float3 nrm)
+{
+    float3 o = bone[3].xyz;
+    float3x3 R = (float3x3)bone;              // PMX bones have no rest rotation: this is the pose
+    float3x3 A = mul(rest, R);                // posed joint axes in world (rows)
+    float3 l  = mul(mul(pos.xyz - o, transpose(R)), transpose(rest));   // joint-space vertex
+    float3 ln = mul(mul(nrm, transpose(R)), transpose(rest));           // joint-space normal
+    float3 right = float3(ViewMatrix._11, ViewMatrix._21, ViewMatrix._31);   // camera axes in world
+    float3 up    = float3(ViewMatrix._12, ViewMatrix._22, ViewMatrix._32);
+    float3 fwd   = float3(ViewMatrix._13, ViewMatrix._23, ViewMatrix._33);
+    bool persp = (mode == SMS_BB_STANDARD_PERSPECTIVE || mode == SMS_BB_ROTATION_PERSPECTIVE || mode == SMS_BB_Y_PERSPECTIVE);
+    float3 Z = fwd;
+    if (persp) { float3 v = o - CameraPosition; Z = dot(v, v) > 1e-8 ? normalize(v) : fwd; }
+    float3 X, Y;
+    if (mode == SMS_BB_Y || mode == SMS_BB_Y_PERSPECTIVE) {
+        Y = normalize(A[1]);
+        float3 z = Z - dot(Z, Y) * Y;
+        if (dot(z, z) < 1e-10) z = cross(right, Y);       // looking straight along the axis
+        Z = normalize(z);
+        X = cross(Y, Z);
+    } else {
+        float3 y0 = (mode == SMS_BB_ROTATION || mode == SMS_BB_ROTATION_PERSPECTIVE) ? A[1] : up;
+        float3 y = y0 - dot(y0, Z) * Z;
+        if (dot(y, y) < 1e-10) y = up - dot(up, Z) * Z;
+        Y = normalize(y);
+        X = cross(Y, Z);
+    }
+    pos.xyz = o + l.x * X + l.y * Y + l.z * Z;
+    nrm = ln.x * X + ln.y * Y + ln.z * Z;
+}
+
+// Self-shadow caster (zplot) that follows billboarded bones; same output as MMD's default.
+float4x4 SMS_LightWVP : WORLDVIEWPROJECTION < string Object = "Light"; >;
+struct SMS_ZOUT { float4 Pos : POSITION; float4 Sh : TEXCOORD0; };
+float4 SMS_ZPS(float4 sh : TEXCOORD0) : COLOR { return float4(sh.z / sh.w, 0, 0, 1); }
+
+// Stages have no MMD edge outline or ground shadow.
 technique SMS_EdgeTec   < string MMDPass = "edge";   > { }
 technique SMS_ShadowTec < string MMDPass = "shadow"; > { }
 '''
 
 
 # ======================================================================= main
-def convert(path, outdir, scale, name, bmt=None, btks=(), tex_format='dds', kalpha_morphs=(), scale_morphs=(), normals='authored'):
+BB_MODES = ['Off', 'Standard', 'StandardPerspective', 'Rotation', 'RotationPerspective', 'Y', 'YPerspective']
+BB_MACROS = ['SMS_BB_OFF', 'SMS_BB_STANDARD', 'SMS_BB_STANDARD_PERSPECTIVE', 'SMS_BB_ROTATION',
+             'SMS_BB_ROTATION_PERSPECTIVE', 'SMS_BB_Y', 'SMS_BB_Y_PERSPECTIVE']
+# J3D SHP1 matrix type -> billboard (J3DShapeMtxBBoard / J3DShapeMtxYBBoard are view-plane, not perspective)
+SHP1_BB = {1: 1, 2: 5}
+
+
+def bb_mode(txt):
+    k = txt.strip().lower().replace('_', '').replace('-', '').replace(' ', '').replace('peespective', 'perspective')
+    for i, m in enumerate(BB_MODES):
+        if m.lower() == k:
+            return i
+    try:
+        return BB_MODES.index(BB_MODES[int(k)])
+    except (ValueError, IndexError):
+        raise SystemExit('unknown billboard mode %r (use one of %s)' % (txt, ', '.join(BB_MODES)))
+
+
+def parse_bb_overrides(items):
+    out = {}
+    for it in items or ():
+        if '=' not in it:
+            raise SystemExit('--billboard expects JOINT=MODE, got %r' % it)
+        j, m = it.rsplit('=', 1)
+        out[j.strip()] = bb_mode(m)
+    return out
+
+
+def convert(path, outdir, scale, name, bmt=None, btks=(), tex_format='dds', kalpha_morphs=(), scale_morphs=(),
+            billboard=None, normalize_normals=False, smooth_angle=60.0, mmd_unlit='auto', sky=None):
     bmd = j3d.BMD(path)
     if bmt:
         j3d.apply_bmt(bmd, bmt)
@@ -1071,17 +1277,97 @@ def convert(path, outdir, scale, name, bmt=None, btks=(), tex_format='dds', kalp
         seen[key] = fn; tex_files.append(fn)
 
     # ---- geometry
-    V, shape_tris = build_geometry(bmd, scale, normals)
+    V, shape_tris = build_geometry(bmd, scale, normalize_normals, smooth_angle)
 
     # ---- material order: OPA (flag 1) -> EDGE (2) -> XLU (4), INF1 order inside each
     inf_order = []
     for t, idx in bmd.hier:
         if t == 0x12 and idx not in inf_order:
             inf_order.append(idx)
-    groups = {}
+    # ---- PMX materials: one per (J3D material, joint, game billboard mode) so that every bone
+    # can carry its own billboard setting in the vertex shader.
+    shape_bb = {si: SHP1_BB.get(bmd.shapes[si]['mtx_type'], 0) for si in range(len(bmd.shapes))}
+    sub = {}   # (mi, ji, gm) -> triangles
+    sub_order = []
     for si in inf_order:
-        groups.setdefault(bmd.shape_material[si], []).append(si)
-    mat_order = sorted(groups, key=lambda mi: ({1: 0, 2: 1, 4: 2}.get(bmd.materials[mi]['flag'], 1), inf_order.index(groups[mi][0])))
+        mi = bmd.shape_material[si]
+        for t in shape_tris[si]:
+            ji = int(V['bone'][t[0]])
+            key = (mi, ji, shape_bb[si])
+            if key not in sub:
+                sub[key] = []; sub_order.append(key)
+            sub[key].append(t)
+    mat_split = {}
+    for mi, ji, gm in sub_order:
+        mat_split.setdefault(mi, []).append((ji, gm))
+    joint_modes = {}
+    for mi, ji, gm in sub_order:
+        joint_modes.setdefault(ji, set()).add(gm)
+    flag_rank = {1: 0, 2: 1, 4: 2}
+    first_seen = {k: i for i, k in enumerate(sub_order)}
+    mat_first = {}
+    for k in sub_order:
+        mat_first.setdefault(k[0], first_seen[k])
+    sub_order.sort(key=lambda k: (flag_rank.get(bmd.materials[k[0]]['flag'], 1), mat_first[k[0]], first_seen[k]))
+    # ---- billboard settings.  A bone's setting carries its child bones with it (BrawlCrate);
+    # J3D billboards are per shape (SHP1) and are not inherited, so a game billboard becomes the
+    # bone's default only when that is exact, otherwise a per-shape setting.
+    billboard = billboard or {}
+    jnames = [j['name'] for j in bmd.joints]
+    for jn in billboard:
+        if jn != 'all' and jn not in jnames:
+            print('  WARNING: --billboard joint %r not in model (joints: %s)' % (jn, ', '.join(jnames)))
+    jid = []
+    for jn in jnames:
+        b0 = safe_ident(jn) or 'joint'; b1 = b0; k = 1
+        while b1 in jid:
+            b1 = '%s_%d' % (b0, k); k += 1
+        jid.append(b1)
+    nj = len(jnames)
+    geom = set(int(x) for x in np.unique(V['bone']))
+
+    def ancestors(j):
+        out = []
+        while j >= 0:
+            out.append(j); j = bmd.joint_parent[j]
+        return out
+    desc_geom = {j: False for j in range(nj)}
+    for g in geom:
+        for a_ in ancestors(g)[1:]:
+            desc_geom[a_] = True
+    joint_game = {}
+    for ji, modes in joint_modes.items():
+        if len(modes) == 1 and 0 not in modes and not desc_geom[ji]:
+            joint_game[ji] = next(iter(modes))
+    joint_mode = {j: billboard.get(jnames[j], billboard.get('all', joint_game.get(j, 0))) for j in range(nj)}
+    shape_macros = {}   # (ji, gm) -> (macro, mode) for game billboards not expressible per bone
+    for mi, ji, gm in sub_order:
+        if gm and ji not in joint_game:
+            shape_macros[(ji, gm)] = ('SMS_BB_%s_%sShape' % (jid[ji], BB_MODES[gm]),
+                                      billboard.get(jnames[ji], billboard.get('all', gm)))
+    for j in range(nj):
+        if joint_game.get(j, 0) or joint_mode[j]:
+            print('  billboard %-24s game=%s  ->  %s' % (jnames[j], BB_MODES[joint_game.get(j, 0)], BB_MODES[joint_mode[j]]))
+    for (ji, gm), (mc, mode) in shape_macros.items():
+        print('  billboard %-24s game=%s on some shapes  ->  %s (%s)' % (jnames[ji], BB_MODES[gm], BB_MODES[mode], mc))
+
+    def rest_axes(ji):
+        Rw = np.diag([1, 1, -1.0]) @ bmd.joint_world[ji][:3, :3] @ np.diag([1, 1, -1.0])
+        return (Rw / np.linalg.norm(Rw, axis=0)).T          # rows = joint X/Y/Z axes in MMD space
+
+    def bb_chain(ji, gm):
+        ch = []
+        if (ji, gm) in shape_macros:
+            ch.append((shape_macros[(ji, gm)][0], ji))
+        ch += [('SMS_BB_' + jid[a_], a_) for a_ in ancestors(ji)]
+        return ch
+
+    def bb_effective(ji, gm):
+        for mc, a_ in bb_chain(ji, gm):
+            md = shape_macros[(ji, gm)][1] if mc.endswith('Shape') else joint_mode[a_]
+            if md:
+                return '%s via %s' % (BB_MODES[md], jnames[a_]) if a_ != ji else BB_MODES[md]
+        return 'Off'
 
     pmx_tex = []; pmx_tex_idx = {}
     def tex_index(fn):
@@ -1089,10 +1375,47 @@ def convert(path, outdir, scale, name, bmt=None, btks=(), tex_format='dds', kalp
             pmx_tex_idx[fn] = len(pmx_tex); pmx_tex.append('tex\\' + fn)
         return pmx_tex_idx[fn]
 
+    def sub_base(mi, ji, gm):
+        base = '%02d_%s' % (mi, safe_ident(bmd.materials[mi]['name']))
+        if len(mat_split[mi]) > 1:
+            base += '__%s' % jid[ji] + ('_%s' % BB_MODES[gm] if len(joint_modes[ji]) > 1 else '')
+        return base
+
+    def sub_prefix(mi, ji, gm):
+        k = mat_split[mi].index((ji, gm))
+        return 'M%02d_' % mi if len(mat_split[mi]) == 1 else 'M%02d_%d_' % (mi, k)
+
+    # ---- unlit look in MMD and sky-dome detection
+    def game_unlit(mi):
+        ch = bmd.materials[mi]['chans']
+        return all(c is None or not c['enable'] for c in ch[:2])
+    no_normals = 10 not in bmd.vtx
+    def mmd_unlit_mat(mi):
+        if mmd_unlit == 'none':
+            return False
+        return game_unlit(mi) and (mmd_unlit == 'all' or no_normals)
+    if sky is None:
+        P_ = V['pos']; tt_ = np.array([t for ts in shape_tris.values() for t in ts])
+        a_, b_, c_ = P_[tt_[:, 0]], P_[tt_[:, 1]], P_[tt_[:, 2]]
+        fn_ = np.cross(b_ - a_, c_ - a_); ar_ = np.linalg.norm(fn_, axis=1)
+        cen_ = (((a_ + b_ + c_) / 3) * ar_[:, None]).sum(0) / max(ar_.sum(), 1e-20)
+        inward = (ar_ * ((fn_ * (cen_ - (a_ + b_ + c_) / 3)).sum(1) > 0)).sum() / max(ar_.sum(), 1e-20)
+        ext = P_.max(0) - P_.min(0)
+        sky = bool(no_normals and inward > 0.95 and ext[1] > 0.25 * max(ext[0], ext[2])
+                   and all(game_unlit(mi) for mi in range(len(bmd.materials))))
+    is_sky = sky
+    if is_sky:
+        print('  sky dome: inward-facing and unlit -> no self-shadow cast/receive')
+    if any(mmd_unlit_mat(mi) for mi in range(len(bmd.materials))):
+        from PIL import Image
+        Image.new('RGB', (32, 32), (255, 255, 255)).save(os.path.join(outdir, 'tex', 'toon_unlit.bmp'))
+        print('  game-unlit materials: white toon + emissive colour for MMD shading')
+
+    mat_order = [k[0] for k in sub_order]
     faces = []; pmx_mats = []
-    for pi, mi in enumerate(mat_order):
+    for pi, (mi, ji, gm) in enumerate(sub_order):
         m = bmd.materials[mi]
-        tris = [t for si in groups[mi] for t in shape_tris[si]]
+        tris = sub[(mi, ji, gm)]
         faces += tris
         ti = -1
         for st in m['stages']:
@@ -1102,9 +1425,28 @@ def convert(path, outdir, scale, name, bmt=None, btks=(), tex_format='dds', kalp
         mc = m['matcolor'][0]
         flags = 0x08 | 0x04  # receive + cast self-shadow
         if m['cull'] == 0: flags |= 0x01
-        pmx_mats.append(dict(name=m['name'], name_en=m['name'], diffuse=(mc[0] / 255, mc[1] / 255, mc[2] / 255, 1.0),
-                             ambient=(0.5, 0.5, 0.5), flags=flags, tex=ti,
-                             memo='J3D mat %d  fx\\%02d_%s.fx' % (mi, mi, safe_ident(m['name'])), nidx=len(tris) * 3))
+        diffuse = (mc[0] / 255, mc[1] / 255, mc[2] / 255, 1.0); ambient = (0.5, 0.5, 0.5); toon = None
+        if mmd_unlit_mat(mi):
+            # The game never lights this material.  For MMD's own shading (and effects that use the
+            # PMX material/toon): no light term, white toon, colour = GX material colour, so the
+            # normals can't darken it.  (The package's .fx is unaffected: it renders the GX channels.)
+            c0 = m['chans'][0]
+            if c0 is not None and c0['matsrc']:
+                # vertex-coloured: MMD's own shading has no vertex colours, so use their average
+                # (untextured) or white (textured: the texture carries the detail)
+                vid = np.unique(np.array(tris).ravel())
+                col = tuple(float(x) for x in V['clr0'][vid, :3].mean(0)) if ti < 0 else (1.0, 1.0, 1.0)
+            else:
+                col = tuple(x / 255 for x in mc[:3])
+            diffuse = (0.0, 0.0, 0.0, 1.0); ambient = col; toon = tex_index('toon_unlit.bmp')
+        if is_sky:
+            flags &= ~(0x04 | 0x08)   # a sky dome must not cast or receive self-shadow
+        mname = m['name'] if len(mat_split[mi]) == 1 else '%s@%s' % (m['name'], jnames[ji])
+        pmx_mats.append(dict(name=mname, name_en=mname, diffuse=diffuse,
+                             ambient=ambient, flags=flags, tex=ti, toon=toon,
+                             memo='J3D mat %d  bone %s  billboard %s  fx\\%s.fx' % (
+                                 mi, jnames[ji], bb_effective(ji, gm), sub_base(mi, ji, gm)),
+                             nidx=len(tris) * 3))
 
     bones = []
     for ji, j in enumerate(bmd.joints):
@@ -1142,7 +1484,7 @@ def convert(path, outdir, scale, name, bmt=None, btks=(), tex_format='dds', kalp
             print('  scale morphs %s_sx/_sy/_sz (%d vertices)' % (bmd.joints[j]['name'], len(vids)))
     model = dict(morphs=morphs, name=name, comment='Converted from %s' % os.path.basename(path) + (' + %s' % os.path.basename(bmt) if bmt else '') +
         ' by bmd2mmd. UV=TEX0, AddUV1=TEX1+LightCh0.rg, AddUV2=CLR0 vertex color, AddUV3=LightCh1, AddUV4=TEX2+LightCh0.ba (channels baked with the game sun).',
-        verts=dict(pos=V['pos'], nrm=V['nrm'], uv=V['uv'], add=add, bone=V['bone'], skin=V['skin']),
+        verts=dict(pos=V['pos'], nrm=V['nrm'], uv=V['uv'], add=add, bone=V['bone']),
         n_adduv=len(add), faces=np.array(faces).reshape(-1), materials=pmx_mats, bones=bones, textures=pmx_tex)
     pmx_path = os.path.join(outdir, name + '.pmx')
     write_pmx(pmx_path, model)
@@ -1150,25 +1492,52 @@ def convert(path, outdir, scale, name, bmt=None, btks=(), tex_format='dds', kalp
 
     # ---- shaders
     open(os.path.join(outdir, 'fx', 'sub', 'SMS_Common.fxsub'), 'w', encoding='utf-8').write(COMMON_FXSUB)
+    bb_file = '%s_billboard.fxsub' % name
+    BL = ['// %s_billboard.fxsub - bone billboard settings for %s.pmx' % (name, name),
+          '// Change a mode and reload the effect (MMEffect > reload).  Modes:',
+          '//   SMS_BB_OFF, SMS_BB_STANDARD, SMS_BB_STANDARD_PERSPECTIVE, SMS_BB_ROTATION,',
+          '//   SMS_BB_ROTATION_PERSPECTIVE, SMS_BB_Y, SMS_BB_Y_PERSPECTIVE',
+          '// Defaults come from the BMD (SHP1 matrix type 1 = Standard, 2 = Y) or bmd2mmd --billboard.',
+          '#ifndef SMS_BILLBOARD_%s' % safe_ident(name).upper(), '#define SMS_BILLBOARD_%s' % safe_ident(name).upper()]
+    BL.append('// A bone\'s setting also moves its child bones (hierarchy shown by indentation).')
+    order = []
+    def walk(j, d):
+        order.append((j, d))
+        for c in range(nj):
+            if bmd.joint_parent[c] == j:
+                walk(c, d + 1)
+    for r in range(nj):
+        if bmd.joint_parent[r] < 0:
+            walk(r, 0)
+    for j, d in order:
+        BL.append('#define %-40s %-30s // %s%s  (game: %s%s)' % (
+            'SMS_BB_' + jid[j], BB_MACROS[joint_mode[j]], '  ' * d, jnames[j], BB_MODES[joint_game.get(j, 0)],
+            '' if j in geom else ', no geometry'))
+    for (ji, gm), (mc, mode) in shape_macros.items():
+        BL.append('#define %-40s %-30s // only the SHP1-billboarded shapes of "%s" (game: %s)' % (mc, BB_MACROS[mode], jnames[ji], BB_MODES[gm]))
+    BL.append('#endif')
+    open(os.path.join(outdir, 'fx', bb_file), 'w', encoding='utf-8').write('\n'.join(BL) + '\n')
     combined = ['// %s_all.fx - assign this ONE effect to the whole model in MMEffect.' % name,
                 '// Every material gets its own technique, routed by MME "Subset" (PMX material index).',
-                '#define SMS_COMBINED', '#include "sub/SMS_Common.fxsub"']
+                '#define SMS_COMBINED', '#include "sub/SMS_Common.fxsub"', '#include "%s"' % bb_file]
     disasm = ['%s - decompiled J3D materials (%s)' % (name, os.path.basename(path)), '']
     per_material_fx = []
-    for pi, mi in enumerate(mat_order):
+    for pi, (mi, ji, gm) in enumerate(sub_order):
         m = bmd.materials[mi]
-        g = MatGen(bmd, mi, pi, tex_files, anims.get(m['name']), kalpha_morphs)
+        bb = dict(chain=[(mc, jnames[a_], rest_axes(a_)) for mc, a_ in bb_chain(ji, gm)],
+                  bone=jnames[ji], game=BB_MODES[gm], file='fx/' + bb_file)
+        g = MatGen(bmd, mi, pi, tex_files, anims.get(m['name']), kalpha_morphs, prefix=sub_prefix(mi, ji, gm), bb=bb)
         code, used = g.fxsub('../tex/')
-        base = '%02d_%s' % (mi, safe_ident(m['name']))
+        base = sub_base(mi, ji, gm)
         open(os.path.join(outdir, 'fx', 'sub', base + '.fxsub'), 'w', encoding='utf-8').write(code)
         open(os.path.join(outdir, 'fx', base + '.fx'), 'w', encoding='utf-8').write(
-            '// Per-material effect for "%s" (PMX material #%d).\n'
+            '// Per-material effect for "%s" (PMX material #%d, bone "%s").\n'
             '// Assign in MMEffect > Effect Assignment > (model) > subset %d.\n'
-            '#include "sub/SMS_Common.fxsub"\n#include "sub/%s.fxsub"\n' % (m['name'], pi, pi, base))
+            '#include "sub/SMS_Common.fxsub"\n#include "%s"\n#include "sub/%s.fxsub"\n' % (pmx_mats[pi]['name'], pi, jnames[ji], pi, bb_file, base))
         combined.append('#include "sub/%s.fxsub"' % base)
         per_material_fx.append((pi, 'fx/%s.fx' % base))
         dis = code.split('/* GX state disassembly')[1].split('*/')[0]
-        disasm.append('=== [%d] %s  (PMX #%d)' % (mi, m['name'], pi) + dis)
+        disasm.append('=== [%d] %s  (PMX #%d, bone %s, billboard %s)' % (mi, m['name'], pi, jnames[ji], bb_effective(ji, gm)) + dis)
     open(os.path.join(outdir, 'fx', name + '_all.fx'), 'w', encoding='utf-8').write('\n'.join(combined) + '\n')
     # auto-applied: one combined effect (Subset-routed techniques) for the whole model
     write_emd(os.path.join(outdir, name + '.emd'), 'fx/%s_all.fx' % name)
@@ -1189,8 +1558,24 @@ if __name__ == '__main__':
     ap.add_argument('--scale-morphs', nargs='+', default=[], metavar='JOINT',
                     help='add per-axis vertex morphs JOINT_sx/_sy/_sz (or "all") so bck2vmd can drive joint scale')
     ap.add_argument('--btk', action='append', default=[], help='.btk texture animation(s) to bake into the shaders')
-    ap.add_argument('--normals', choices=['authored', 'smooth', 'flat'], default='authored',
-                    help='authored = BMD normals (default); smooth = also weld normals across UV/colour seams (60deg crease); flat = face normals')
     ap.add_argument('--bmt', help='optional .bmt material table that overrides the model\'s MAT3/TEX1')
+    ap.add_argument('--billboard', action='append', default=[], metavar='JOINT=MODE',
+                    help='bone billboard setting: Off, Standard, StandardPerspective, Rotation, RotationPerspective, '
+                         'Y or YPerspective. JOINT may be "all". Default: from the BMD (SHP1 matrix type).')
+    ap.add_argument('--normalize-normals', action='store_true',
+                    help='store unit-length normals (default: exact GX-decoded normals, length kept)')
+    ap.add_argument('--smooth-angle', type=float, default=60.0, metavar='DEG',
+                    help='for shapes without BMD normals: crease angle of the generated smooth normals '
+                         '(default 60: terrain and curved surfaces smooth, box corners stay crisp. '
+                         '180 = blend everything)')
+    ap.add_argument('--mmd-unlit', choices=('auto', 'all', 'none'), default='auto',
+                    help='give materials the game never lights a white toon + emissive colour so MMD\'s own '
+                         'shading does not darken them: auto = models without BMD normals (sky, sea, palms...), '
+                         'all = every unlit material, none = off')
+    ap.add_argument('--sky', dest='sky', action='store_true', default=None,
+                    help='treat as a sky dome (no self-shadow). Default: detected automatically')
+    ap.add_argument('--no-sky', dest='sky', action='store_false')
     a = ap.parse_args()
-    convert(a.bmd, a.outdir, a.scale, a.name or os.path.splitext(os.path.basename(a.bmd))[0], a.bmt, a.btk, a.tex, a.kalpha_morph, a.scale_morphs, a.normals)
+    convert(a.bmd, a.outdir, a.scale, a.name or os.path.splitext(os.path.basename(a.bmd))[0], a.bmt, a.btk, a.tex,
+            a.kalpha_morph, a.scale_morphs, parse_bb_overrides(a.billboard), a.normalize_normals, a.smooth_angle,
+            a.mmd_unlit, a.sky)

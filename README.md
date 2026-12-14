@@ -7,6 +7,7 @@ map/  map.pmx                     65,225 verts · 53,696 tris · 58 materials ·
       tex/*.dds                   textures as DDS with full mip chains (see "Textures" below)
       fx/map_all.fx               ONE effect for the whole model (MME Subset routing)
       fx/NN_<material>.fx         per-material effects (for manual subset assignment)
+      fx/map_billboard.fxsub      per-bone billboard settings (see "Bone billboard settings")
       fx/sub/SMS_Common.fxsub     shared GX/TEV emulation (lighting, texgen, TEV compare ops, output)
       fx/sub/NN_<material>.fxsub  decompiled TEV program + render state for that material
 sky/  same layout (4 materials). Built with sky.bmt applied: its MAT3/TEX1 replace the
@@ -21,6 +22,8 @@ basket, belldolpic, dptmontefence, dptweathercock, manhole, monumentshine, super
 palmleaf, palmnormal/  palm trees; each frond is its own bone (13 bones) so they can be posed
 back_nozzle_item, batu_sign, billboardsun, bottle_large, bottle_short, chip_shine_model1,
 coin, coin_blue, coin_red, shine, shine_empty, super_rock_down/  items and props
+      (shine and shine_empty: the star-glow card is a J3D billboard and faces the camera;
+      super_rock_down has 17 PMX materials, one per piece bone, so each piece can be billboarded)
       (coins have no textures: their colour comes entirely from TEV constants and lighting;
       super_rock_down keeps its 10-bone break-apart rig; back_nozzle_item's toon shading
       uses GX SRTG, the lit colour as UVs into the H_toon ramp. Its 8x8
@@ -51,6 +54,63 @@ PMX allows at most 4 additional UVs. Each UV layer now has its own slot, and Lig
 
 Coordinates: Z mirrored to MMD's left-handed space, scale 0.125 (1 game cm = 1/8 MMD unit, so Mario ≈ Miku height).
 Triangle winding was checked against the authored normals (99.9 % agreement).
+
+## Vertex normals (exact from the BMD)
+Every PMX vertex normal is the model's own VTX1 normal, decoded the way the GameCube GPU decodes it:
+- s16 normals use 14 fraction bits and s8 use 6. The hardware ignores the file's "frac" field for normals.
+- The normal is transformed by the J3D normal matrix: the inverse-transpose of the vertex's joint matrix, or of the weighted envelope matrix for skinned vertices. It is then mirrored into MMD space.
+- Its length is kept. GX does not renormalise normals, and the shaders don't either. `SMS_NormalizeNormals` in MMEffect switches renormalising on.
+
+Checked against the raw VTX1 bytes for all 23 models that have normals: the largest difference is 3e-8, which is float32 rounding.
+
+Two cases are worth knowing about:
+- **basket and shine_empty:** these have non-uniformly scaled joints (basket 0.90/0.96/0.90, shine_empty's glow z 0.686). Earlier builds rotated their normals by the plain joint matrix, which skewed them by up to 19°. They now use the inverse-transpose, as J3D does.
+- **bottle_large:** its normals are stored as s16 with frac field 15. The GPU reads them with 14 fraction bits, so in the game they have length 2 and the lit part is twice as bright before clamping. The PMX keeps length 2. Use `--normalize-normals` if you need unit normals for other tools.
+
+Some geometry has **no normals in the .bmd**: most of the map (49 of its 58 shapes), sky, sea, seaindirect, the palm trees and dptmontefence, plus some parts of bottle_large and bottle_short. The game never lights it; its shading is the vertex colours. For it, every .bmd → .pmx conversion builds smooth normals:
+- **Welding:** vertices are welded by position across the whole model, so UV, vertex-colour and shape seams don't split the smoothing.
+- **Smoothing clusters:** the faces around each point are grouped into smoothing clusters. Faces join when they meet at less than `--smooth-angle` (default 60°), and every vertex in a cluster gets the same angle-weighted normal. Terrain and curved walls come out smooth while box corners stay crisp; `--smooth-angle 180` blends everything.
+- **Vertices on a crease** are split, one copy per side. The map gains 8,440 vertices from this (65,225 → 73,665).
+- **Meeting game normals:** where generated geometry touches vertices that have BMD normals, it takes those normals, so the two meet without a seam.
+
+Checked on all 27 models: no generated-normal seams remain. Vertices with BMD normals are never changed. The few hard edges left (map 220, back_nozzle_item 12, dptweathercock 7, super_rock_down 7, manhole 2) are in the game's own normals, so they're kept exactly as stored.
+
+### Sky, sea and other unlit models in MMD's own shading
+The sky's normals point into the dome, which is correct for a sky seen from inside, and its triangles face inward with back-face culling, as in the game. The game never lights the sky, sea, seaindirect, palm trees or dptmontefence: these models have no normals in the .bmd, and every material is unlit. MMD's default shading (and any effect that uses the PMX toon and light) still lights them, though. With a sky dome's inward normals, the top faces away from the light, so it went grey.
+
+For such models, each material is now set up so MMD can't darken it:
+- **No light term:** diffuse is set to 0, so MMD's lighting adds nothing.
+- **Emissive colour:** "ambient" (MMD's emissive) holds the game colour. Untextured, vertex-coloured materials like the sky's base layer `_03_sky` get the average of their vertex colours (sky blue), because MMD's own shading can't display vertex colours.
+- **White toon:** a white toon texture, `tex/toon_unlit.bmp`.
+
+Sky domes are detected automatically (inward-facing, tall and unlit) and don't cast or receive self-shadow, so the dome can't shadow the stage.
+
+The package's `.emd` / `.fx` render the real GX colour channels, vertex colours and TEV, so they're unaffected. Use them for the true look. Options: `--mmd-unlit auto|all|none` (`all` also applies this to unlit materials of lit models such as the map) and `--sky` / `--no-sky`.
+
+## Bone billboard settings
+Every bone has a billboard setting, applied in the vertex shader. A bone's setting also carries its child bones, as in BrawlCrate. Each model has one editable file, `fx/<model>_billboard.fxsub`, listing every bone in hierarchy order:
+```
+#define SMS_BB_shine      SMS_BB_OFF        // shine  (game: Off, no geometry)
+#define SMS_BB_starglow   SMS_BB_STANDARD   //   starglow  (game: Standard)
+#define SMS_BB_body       SMS_BB_OFF        //   body  (game: Off)
+```
+Change a value and reload the effect in MMEffect. The modes are:
+
+| Setting | Behaviour |
+|---|---|
+| `SMS_BB_OFF` | Normal bone |
+| `SMS_BB_STANDARD` | Bone XY plane parallel to the screen, bone Y = screen up. Ignores the bone's rotation (J3D SHP1 type 1) |
+| `SMS_BB_STANDARD_PERSPECTIVE` | Like Standard, but faces the camera position rather than the view plane |
+| `SMS_BB_ROTATION` | Parallel to the screen, but keeps the bone's roll (its Y axis projected on screen) |
+| `SMS_BB_ROTATION_PERSPECTIVE` | Rotation, facing the camera position |
+| `SMS_BB_Y` | Turns only about the bone's own Y axis, toward the view direction (J3D SHP1 type 2) |
+| `SMS_BB_Y_PERSPECTIVE` | Y, turning toward the camera position |
+
+- **Defaults:** these come from the BMD. J3D stores billboarding per shape (SHP1 matrix type), and only `shine` and `shine_empty` use it: their star-glow card is a Standard billboard. A game billboard becomes the bone's default only when that is exact, meaning all the bone's geometry is billboarded and no child bone has geometry. Otherwise it gets its own `..._Shape` line. The JNT1 flag value 2 seen on many joints only marks joints without geometry and is not a billboard.
+- **Command line:** you can also set modes at conversion time with `--billboard JOINT=MODE` (repeatable; `JOINT` may be `all`). MODE is one of `Off, Standard, StandardPerspective, Rotation, RotationPerspective, Y, YPerspective`.
+- **How it works:** the vertex is taken into its bone's space using the live bone matrix (CONTROLOBJECT) and the joint's rest axes. It is then rebuilt on camera-facing axes, so posing and moving bones still works and the joint's scale is kept, as `J3DCalcBBoardMtx` does. Normals turn with it. Each material also has a zplot technique, so self-shadows follow the billboard.
+- **Checks:** Standard and Y reproduce `J3DCalcBBoardMtx` and `J3DCalcYBBoardMtx` to 5e-13, going through the Z mirror into MMD and back to game view space (200 random joints and cameras). All shaders compile in all 7 modes.
+- **Material split:** to let every bone carry its own setting, a J3D material whose shapes sit on several bones becomes one PMX material per bone, named `material@bone`. Only super_rock_down is affected (2 → 17 materials).
 
 ## Light channels 0 and 1
 Each GX material has two color channels (COLOR0/ALPHA0 and COLOR1/ALPHA1). For each channel it chooses a material source (register or vertex color), whether lighting is enabled, which light slots light it (`litmask`), an ambient source, a diffuse function and an attenuation function.
@@ -110,13 +170,9 @@ scene.bin is the stage's JDrama object tree: nested groups of actors, each with 
 - **scene/scene_objects.csv / .json** list every object: bone, type, description, character, model name, group path, game position, rotation and scale, the converted MMD position, and **`converted_model`**, the path of the matching PMX in this package. 97 placements are linked: palms, manholes, crates, weathercocks, flags, cannon, monument, bell, fence, coins, blue coins, Shine Sprites, sun billboards and the Shine chip.
 - Placing a prop: load its PMX and copy the bone's position, or the `mmd_x/y/z` and `rot_*` columns from the CSV. The scale column gives non-uniform object scales (flags use 1×8×2 and similar), which PMX bones can't hold.
 - Checked against map.pmx: Mario, the cannon and all NPCs sit exactly on the ground surface beneath them.
-- **Transform morphs (`--transform-morphs`):** one vertex morph per placed object (388 of them), named exactly like its bone, so an object's placement can be driven by a **morph weight** instead of a bone:
-  - each morph owns a hidden helper vertex skinned to its own bone, and its offset is the object's translation in MMD space (`mmd_x/y/z`), so weight 1 puts the object's origin at its scene position and weight 0 at the rig origin;
-  - the rotation and the non-uniform scale that go with it are listed in **scene/scene_transform_morphs.csv / .json** per morph (the MMD-space rotation matrix `rot_rRC` and `scale_x/y/z`), because a PMX vertex morph stores offsets only;
-  - the rig itself does not move: bones keep the placement, the morphs start at 0.
 
 ```
-python tools/scene2pmx.py scene.bin outdir [--scale 0.125] [--name scene] [--models <folder of converted models>] [--transform-morphs]
+python tools/scene2pmx.py scene.bin outdir [--scale 0.125] [--name scene] [--models <folder of converted models>]
 ```
 
 ## MMD project (`delfino_plaza.pmm`, `tools/scene2pmm.py`)
@@ -224,6 +280,7 @@ Included in bti_pmx/: flagmonte, flagredsun and flagwhite (flags with wave), and
 ## Re-running
 ```
 python tools/bmd2mmd.py some_model.bmd outdir --name name [--scale 0.125] [--bmt some_model.bmt] [--btk anim.btk ...] [--tex dds|png]
+       [--billboard JOINT=MODE ...] [--normalize-normals] [--smooth-angle DEG] [--mmd-unlit auto|all|none] [--sky|--no-sky]
 python tools/bti2png.py *.bti -o outdir [--format dds|png]   (DDS by default)
 python tools/sun2pmx.py scene.bin package_dir [--texture sun.bti]
 python tools/scene2pmm.py scene.bin package_dir out.pmm [--root WINPATH]
