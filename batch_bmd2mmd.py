@@ -1,69 +1,168 @@
-"""Batch-convert every .bmd under a folder to PMX with bmd2mmd, optionally with .bmt material tables.
+"""batch_bmd2mmd: convert every .bmd in a folder (recursively) to PMX with bmd2mmd.
 
-usage: python batch_bmd2mmd.py INPUT_DIR OUTPUT_DIR [options]
-  --normals authored|smooth|flat   --scale 0.125   --tex dds|png   --no-recurse
-  --bmt FILE.bmt        apply this one material table to EVERY model
-  --bmt-dir DIR         per model, use DIR/<model name>.bmt if it exists
-  --bmt-auto            per model, use <model name>.bmt from the model's own folder if it exists
-                        (this is also on by default when neither --bmt nor --bmt-dir is given)
-  --btk-auto            also bake <model name>.btk from the model's folder, if present
-Each model goes to OUTPUT_DIR/<model name>/. Failures are reported and skipped.
+usage: python batch_bmd2mmd.py <input folder or .bmd> <outdir> [--scale 0.125] [--tex dds|png]
+
+Output: <outdir>/<sub folders of input>/<model>/<model>.pmx (plus tex/, fx/, .emd).
+A <model>.bmt or <model>.btk next to a .bmd is applied automatically.
+
+Normals: the BMD's own VTX1 normals are always kept (never renormalised). After each
+conversion the written .pmx is read back and compared with normals re-derived from the .bmd.
+Geometry that has no normals in the .bmd gets generated smooth normals and is counted
+separately: the game stores nothing to be exact to there.
 """
-import os, sys, argparse, traceback
-import bmd2mmd
+import argparse, contextlib, io, os, struct, sys, traceback
+import numpy as np
+import bmd2mmd, j3d
 
-ap = argparse.ArgumentParser()
-ap.add_argument('indir'); ap.add_argument('outdir')
-ap.add_argument('--scale', type=float, default=0.125)
-ap.add_argument('--tex', choices=['dds', 'png'], default='dds')
-ap.add_argument('--normals', choices=['authored', 'smooth', 'flat'], default='authored')
-ap.add_argument('--no-recurse', action='store_true')
-ap.add_argument('--bmt'); ap.add_argument('--bmt-dir'); ap.add_argument('--bmt-auto', action='store_true')
-ap.add_argument('--btk-auto', action='store_true')
-a = ap.parse_args()
-if a.bmt and not os.path.isfile(a.bmt):
-    sys.exit('--bmt file not found: ' + a.bmt)
-auto = a.bmt_auto or not (a.bmt or a.bmt_dir)
+# same per-model options as build_all.sh
+PRESETS = {'belldolpic': dict(kalpha_morphs=[0]), 'monumentshine': dict(kalpha_morphs=[0])}
+TOLERANCE = 1e-6     # PMX stores float32
 
 
-def find_ci(folder, fname):
-    """case-insensitive lookup (game files are often upper/lower mixed)"""
-    if not os.path.isdir(folder): return None
-    for n in os.listdir(folder):
-        if n.lower() == fname.lower(): return os.path.join(folder, n)
-    return None
+def say(text):
+    """print that survives consoles which can't show Japanese names"""
+    enc = sys.stdout.encoding or 'utf-8'
+    print(text.encode(enc, 'replace').decode(enc), flush=True)
 
 
-files = []
-for root, _, names in os.walk(a.indir):
-    files += [os.path.join(root, n) for n in names if n.lower().endswith('.bmd')]
-    if a.no_recurse: break
-files.sort()
-print('found %d .bmd files' % len(files))
+def find_models(src):
+    if os.path.isfile(src):
+        return [(src, '')]
+    out = []
+    for root, dirs, files in os.walk(src):
+        dirs.sort()
+        rel = os.path.relpath(root, src)
+        out += [(os.path.join(root, f), '' if rel == '.' else rel)
+                for f in sorted(files) if f.lower().endswith('.bmd')]
+    return out
 
-used, ok, bad = set(), [], []
-for i, p in enumerate(files, 1):
-    stem = os.path.splitext(os.path.basename(p))[0]
-    name, k = stem, 2
-    while name in used:                      # same file name in different folders
-        name = '%s_%d' % (stem, k); k += 1
-    used.add(name)
-    folder = os.path.dirname(p)
-    bmt = a.bmt
-    if not bmt and a.bmt_dir:
-        bmt = find_ci(a.bmt_dir, stem + '.bmt')
-    if not bmt and auto:
-        bmt = find_ci(folder, stem + '.bmt')
-    btks = []
-    if a.btk_auto:
-        b = find_ci(folder, stem + '.btk')
-        if b: btks.append(b)
-    print('\n[%d/%d] %s  bmt=%s  btk=%s' % (i, len(files), p, bmt or '-', btks[0] if btks else '-'))
-    try:
-        bmd2mmd.convert(p, os.path.join(a.outdir, name), a.scale, name, bmt, btks, a.tex, (), (), a.normals)
-        ok.append(name)
-    except Exception:
-        traceback.print_exc(); bad.append(p)
 
-print('\ndone: %d converted, %d failed' % (len(ok), len(bad)))
-for p in bad: print('  FAILED', p)
+def companion(path, ext):
+    folder = os.path.dirname(path) or '.'
+    want = os.path.splitext(os.path.basename(path))[0].lower() + ext
+    return next((os.path.join(folder, f) for f in os.listdir(folder) if f.lower() == want), None)
+
+
+def read_pmx_vertices(path):
+    """(positions, normals) as float32, straight from the file's bytes."""
+    d = open(path, 'rb').read()
+    nadd, bone_size = d[10], d[14]
+    o = 17
+    for _ in range(4):                       # names and comments
+        o += 4 + struct.unpack_from('<i', d, o)[0]
+    n, = struct.unpack_from('<i', d, o); o += 4
+    pos = np.empty((n, 3), np.float32); nrm = np.empty((n, 3), np.float32)
+    for i in range(n):
+        pos[i] = np.frombuffer(d, '<f4', 3, o)
+        nrm[i] = np.frombuffer(d, '<f4', 3, o + 12)
+        o += 32 + 16 * nadd
+        deform = d[o]
+        o += 1 + (bone_size if deform == 0 else 2 * bone_size + 4) + 4   # + edge scale
+    return pos, nrm
+
+
+def expected_normals(bmd, scale):
+    """{(float32 position bytes, VTX1 normal index): [normals the PMX may carry]}"""
+    P, N = bmd.vtx[9], bmd.vtx.get(10)
+    mirror = np.array([1, 1, -1])
+    out, cache = {}, {}
+    if N is None:
+        return out
+    for sh in bmd.shapes:
+        cur = [0] * 10
+        for pk in sh['packets']:
+            for k, m in enumerate(pk['matrices']):
+                if m != 0xFFFF:
+                    cur[k] = m
+            for _, verts in pk['prims']:
+                for v in verts:
+                    if 10 not in v:
+                        continue
+                    drw = cur[v.get(0, 0) // 3]
+                    if drw not in cache:
+                        M = bmd2mmd._vertex_matrix(bmd, drw)[0]
+                        cache[drw] = M, np.linalg.inv(M[:3, :3]).T
+                    M, NM = cache[drw]
+                    n0 = N[v[10]]
+                    n = NM @ n0
+                    length = np.linalg.norm(n)
+                    if length > 0:
+                        n = n * (np.linalg.norm(n0) / length)
+                    p = (M @ np.r_[P[v[9]], 1.0])[:3] * mirror * scale
+                    key = p.astype(np.float32).tobytes(), v[10]
+                    out.setdefault(key, []).append((n * mirror).astype(np.float32))
+    return out
+
+
+def check_normals(bmd, V, pmx_path, scale):
+    """(game-normal vertices, generated-normal vertices, mismatches, largest difference)"""
+    pos, nrm = read_pmx_vertices(pmx_path)
+    if len(pos) != len(V['has_n']):
+        raise RuntimeError('PMX vertex count does not match the converted geometry')
+    want = expected_normals(bmd, scale)
+    bad, worst = 0, 0.0
+    for i in np.flatnonzero(V['has_n']):
+        cands = want.get((pos[i].tobytes(), int(V['nidx'][i])))
+        if not cands:
+            bad += 1; continue
+        diff = float(min(np.abs(c - nrm[i]).max() for c in cands))
+        worst = max(worst, diff)
+        bad += diff > TOLERANCE
+    game = int(V['has_n'].sum())
+    return game, len(pos) - game, int(bad), worst
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('input'); ap.add_argument('outdir')
+    ap.add_argument('--scale', type=float, default=0.125)
+    ap.add_argument('--tex', choices=['dds', 'png'], default='dds')
+    ap.add_argument('--smooth-angle', type=float, default=60.0, help='only for geometry without BMD normals')
+    ap.add_argument('-v', '--verbose', action='store_true', help='show the full converter output')
+    a = ap.parse_args()
+
+    models = find_models(a.input)
+    if not models:
+        sys.exit('no .bmd files found in %s' % a.input)
+    os.makedirs(a.outdir, exist_ok=True)
+    log_path = os.path.join(a.outdir, 'batch_log.txt')
+    failed, mismatched = [], []
+    with open(log_path, 'w', encoding='utf-8') as log:
+        for i, (path, rel) in enumerate(models, 1):
+            name = os.path.splitext(os.path.basename(path))[0]
+            label = os.path.join(rel, name)
+            out = os.path.join(a.outdir, rel, name)
+            buf = io.StringIO()
+            try:
+                bmt, btk = companion(path, '.bmt'), companion(path, '.btk')
+                with contextlib.redirect_stdout(buf):
+                    _, _, V = bmd2mmd.convert(
+                        path, out, a.scale, name, bmt=bmt, btks=[btk] if btk else [], tex_format=a.tex,
+                        smooth_angle=a.smooth_angle, normalize_normals=False, **PRESETS.get(name.lower(), {}))
+                # a fresh parse, so the check does not share state with the conversion
+                bmd = j3d.BMD(path)
+                game, generated, bad, worst = check_normals(bmd, V, os.path.join(out, name + '.pmx'), a.scale)
+                if bad:
+                    mismatched.append(label)
+                verdict = 'MISMATCH (%d vertices)' % bad if bad else (
+                    'ok' if game else 'NO NORMALS IN THIS BMD (all normals generated)')
+                status = '%s  game normals %d, generated %d, max diff %.1e' % (verdict, game, generated, worst)
+                if bmd.vtx_formats.get(10, (0,))[0] != 0:
+                    status += '  WARNING: NBT normal format, which j3d.py does not decode properly'
+                    mismatched.append(label)
+            except (Exception, SystemExit) as e:
+                failed.append(label)
+                status = 'FAILED  %s: %s' % (type(e).__name__, e)
+                buf.write(traceback.format_exc())
+            line = '[%d/%d] %s: %s' % (i, len(models), label, status)
+            log.write('%s\n%s\n' % (line, buf.getvalue()))
+            if a.verbose:
+                say(buf.getvalue())
+            say(line)
+    say('\n%d converted, %d failed, %d with normal problems. Log: %s' % (
+        len(models) - len(failed), len(failed), len(set(mismatched)), log_path))
+    sys.exit(1 if failed or mismatched else 0)
+
+
+if __name__ == '__main__':
+    main()
