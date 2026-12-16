@@ -106,6 +106,12 @@ def write_pmx(path, model):
     for mo in morphs:
         # material morph (type 8): every offset is a no-op multiply unless given; MME effects
         # read the morph weight through CONTROLOBJECT for things PMX can't express
+        if mo.get('type', 8) == 2:      # bone morph: offsets = (bone index, translation xyz, quaternion xyzw)
+            w.s(mo['name']); w.s(mo.get('name_en', mo['name'])); w.p('B', mo.get('panel', 4)); w.p('B', 2)
+            w.p('i', len(mo['offsets']))
+            for bi, t, q in mo['offsets']:
+                w.idx(bs, int(bi)); w.p('3f', *t); w.p('4f', *q)
+            continue
         if mo.get('type', 8) == 1:      # vertex morph
             w.s(mo['name']); w.s(mo.get('name_en', mo['name'])); w.p('B', mo.get('panel', 4)); w.p('B', 1)
             w.p('i', len(mo['offsets']))

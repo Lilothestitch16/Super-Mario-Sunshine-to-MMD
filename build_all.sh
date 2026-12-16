@@ -37,6 +37,7 @@ for a in "$IN"/*.bck; do
   done
 done
 sc=$(f scene.bin); [ -n "$sc" ] && python3 "$T/scene2pmx.py" "$sc" "$OUT/scene" --models "$OUT"
+[ -n "$sc" ] && python3 "$T/scene2morph.py" "$sc" "$OUT/scene" --models "$OUT"
 [ -n "$sc" ] && python3 "$T/sun2pmx.py" "$sc" "$OUT" ${SUN_TEXTURE:+--texture "$SUN_TEXTURE"}
 # MMD project with every placed model; set PMM_ROOT to the Windows folder of the package for absolute paths
 [ -n "$sc" ] && python3 "$T/scene2pmm.py" "$sc" "$OUT" "$OUT/delfino_plaza.pmm" ${PMM_ROOT:+--root "$PMM_ROOT"}

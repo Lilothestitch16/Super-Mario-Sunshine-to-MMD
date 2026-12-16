@@ -45,6 +45,8 @@ def read_pmx(path):
         for _ in range(cnt):
             if typ == 1:
                 tg.append(i(vs, False)); o += 12
+            elif typ == 2:                      # bone morph: bone, translation, quaternion
+                tg.append(i(bs)); o += 28
             else:
                 assert typ == 8
                 tg.append(i(ms)); op = d[o]; o += 1

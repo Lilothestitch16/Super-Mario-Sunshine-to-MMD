@@ -1,4 +1,5 @@
 """batch_bmd2mmd: convert every .bmd in a folder (recursively) to PMX with bmd2mmd.
+A scene.bin found there is converted too (scene2morph: PMX with Translation/Rotation/Scale morphs + VMD), after the models.
 
 usage: python batch_bmd2mmd.py <input folder or .bmd> <outdir> [--scale 0.125] [--tex dds|png]
 
@@ -12,7 +13,7 @@ separately: the game stores nothing to be exact to there.
 """
 import argparse, contextlib, io, os, struct, sys, traceback
 import numpy as np
-import bmd2mmd, j3d
+import bmd2mmd, j3d, scene2morph
 
 # same per-model options as build_all.sh
 PRESETS = {'belldolpic': dict(kalpha_morphs=[0]), 'monumentshine': dict(kalpha_morphs=[0])}
@@ -25,15 +26,17 @@ def say(text):
     print(text.encode(enc, 'replace').decode(enc), flush=True)
 
 
-def find_models(src):
+def find_models(src, name=None):
+    """.bmd files (or, with name='scene.bin', that file) below src, as (path, relative folder)"""
+    ext = name or '.bmd'
     if os.path.isfile(src):
-        return [(src, '')]
+        return [(src, '')] if src.lower().endswith(ext) else []
     out = []
     for root, dirs, files in os.walk(src):
         dirs.sort()
         rel = os.path.relpath(root, src)
         out += [(os.path.join(root, f), '' if rel == '.' else rel)
-                for f in sorted(files) if f.lower().endswith('.bmd')]
+                for f in sorted(files) if (f.lower() == name if name else f.lower().endswith(ext))]
     return out
 
 
@@ -118,12 +121,14 @@ def main():
     ap.add_argument('--scale', type=float, default=0.125)
     ap.add_argument('--tex', choices=['dds', 'png'], default='dds')
     ap.add_argument('--smooth-angle', type=float, default=60.0, help='only for geometry without BMD normals')
+    ap.add_argument('--no-scene', action='store_true', help='skip scene.bin')
     ap.add_argument('-v', '--verbose', action='store_true', help='show the full converter output')
     a = ap.parse_args()
 
     models = find_models(a.input)
-    if not models:
-        sys.exit('no .bmd files found in %s' % a.input)
+    scenes = [] if a.no_scene else find_models(a.input, 'scene.bin')
+    if not models and not scenes:
+        sys.exit('no .bmd or scene.bin files found in %s' % a.input)
     os.makedirs(a.outdir, exist_ok=True)
     log_path = os.path.join(a.outdir, 'batch_log.txt')
     failed, mismatched = [], []
@@ -159,8 +164,26 @@ def main():
             if a.verbose:
                 say(buf.getvalue())
             say(line)
+        for path, rel in scenes:
+            label = os.path.join(rel, 'scene.bin')
+            buf = io.StringIO()
+            try:
+                with contextlib.redirect_stdout(buf):
+                    err = scene2morph.convert(path, os.path.join(a.outdir, rel, 'scene'), a.scale,
+                                              models_dir=a.outdir)
+                status = 'ok  %s' % buf.getvalue().strip().splitlines()[-2 if 'skipped' in buf.getvalue() else -1]
+                if err >= 1e-4:
+                    mismatched.append(label); status = 'MISMATCH  ' + status
+            except (Exception, SystemExit) as e:
+                failed.append(label); status = 'FAILED  %s: %s' % (type(e).__name__, e)
+                buf.write(traceback.format_exc())
+            line = '[scene] %s: %s' % (label, status)
+            log.write('%s\n%s\n' % (line, buf.getvalue()))
+            if a.verbose:
+                say(buf.getvalue())
+            say(line)
     say('\n%d converted, %d failed, %d with normal problems. Log: %s' % (
-        len(models) - len(failed), len(failed), len(set(mismatched)), log_path))
+        len(models) + len(scenes) - len(failed), len(failed), len(set(mismatched)), log_path))
     sys.exit(1 if failed or mismatched else 0)
 
 
