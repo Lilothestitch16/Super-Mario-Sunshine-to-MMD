@@ -12,12 +12,17 @@ first 15 Shift-JIS bytes (what MMD and VMD address); the CSV maps each name to i
 
 Not placements and skipped: manager nodes whose payload is text, not a transform (tiny scale).
 
-usage: scene2morph.py scene.bin outdir [--scale 0.125] [--name scene] [--marker 0.5] [--models DIR] [--frame 0] [--chunk N]
+usage: scene2morph.py scene.bin outdir [--scale 0.125] [--name scene] [--marker 0.5] [--models DIR] [--frame 0] [--chunk 50] [--merge]
+       scene2morph.py --merge-only DIR [--name scene]
+
+Merging: --merge also joins the chunk files just written into one <name>_morph.pmx/.vmd (+ <name>_morph_merged_map.csv),
+--merge-only DIR does that for chunk files already in DIR. The merge works on the files themselves (no scene.bin needed) and
+the result equals a --chunk 0 conversion. One big file may hang MikuMikuDance; the chunk files are left in place.
 """
-import os, sys, csv, struct, argparse
+import os, sys, re, csv, glob, struct, argparse
 import numpy as np
 import scene2pmx
-from bmd2mmd import write_pmx
+from bmd2mmd import write_pmx, idx_size
 from bck2vmd import mat_to_quat, sjis
 
 S = np.diag([1.0, 1.0, -1.0])
@@ -199,9 +204,18 @@ def check(pmx, vmd, rows, scale):
     return worst
 
 
-def convert(path, outdir, scale=0.125, name='scene', marker_size=0.5, models_dir=None, frame=0, chunk=0):
+DEFAULT_CHUNK = 50      # objects per PMX/VMD pair; one 398-object file (556 morphs) hangs MikuMikuDance on load
+
+
+def convert(path, outdir, scale=0.125, name='scene', marker_size=0.5, models_dir=None, frame=0, chunk=DEFAULT_CHUNK):
     """chunk = objects per PMX (0 = all in one). Returns the worst read-back error."""
     rows, _ = scene2pmx.convert(path, outdir, scale, name, models_dir)        # also writes the bone rig + CSV/JSON
+    return emit(rows, os.path.basename(path), outdir, scale, name, marker_size, frame, chunk)
+
+
+def emit(rows, srcname, outdir, scale=0.125, name='scene', marker_size=0.5, frame=0, chunk=DEFAULT_CHUNK):
+    """Write the morph PMX/VMD files and the map CSV for already-read placement rows (as scene2pmx.convert returns
+    them, or as saved in scene_objects.json). Non-placements are skipped. Returns the worst read-back error."""
     skipped = [r for r in rows if not is_placement(r)]
     rows = [r for r in rows if is_placement(r)]
     parts = [rows[k:k + chunk] for k in range(0, len(rows), chunk)] if chunk else [rows]
@@ -211,7 +225,7 @@ def convert(path, outdir, scale=0.125, name='scene', marker_size=0.5, models_dir
         model, info = build(part, scale, marker_size, start=len(allinfo) + 1)
         model['name'] = mname
         model['comment'] = ('Placements from %s as morphs (%d objects). T### = translation, R### = rotation, S### = scale; '
-                            'weight 1 = game value. Load %s.vmd to place everything.' % (os.path.basename(path), len(part), mname))
+                            'weight 1 = game value. Load %s.vmd to place everything.' % (srcname, len(part), mname))
         pmx_path = os.path.join(outdir, mname + '.pmx'); vmd_path = os.path.join(outdir, mname + '.vmd')
         write_pmx(pmx_path, model)
         keys = [m['name'] for m in model['morphs']]
@@ -234,20 +248,229 @@ def convert(path, outdir, scale=0.125, name='scene', marker_size=0.5, models_dir
         for i in allinfo:
             wr.writerow([i['index'], i['model'], i['bone'], i['type'], i['desc'], i['bone_name'],
                          *[nm if on else '' for nm, on in zip(i['names'], i['active'])]])
-    print('%s: %d objects -> %d morphs in %d PMX file(s)' % (os.path.basename(path), len(rows), total, len(parts)))
+    print('%s: %d objects -> %d morphs in %d PMX file(s)' % (srcname, len(rows), total, len(parts)))
     if skipped:
         print('  skipped %d non-placement nodes: %s' % (len(skipped), ', '.join(sorted({r['type'] for r in skipped}))))
     return worst
 
 
+# ======================================================================= merge chunk files back into one
+class _Rd:
+    def __init__(self, d):
+        self.d, self.p = d, 0
+
+    def u(self, fmt):
+        v = struct.unpack_from('<' + fmt, self.d, self.p); self.p += struct.calcsize('<' + fmt)
+        return v if len(v) > 1 else v[0]
+
+    def raw(self, n):
+        r = self.d[self.p:self.p + n]; self.p += n
+        return r
+
+    def txt(self):
+        return self.raw(self.u('i'))
+
+    def idx(self, size, signed=True):
+        return self.u({1: 'b', 2: 'h', 4: 'i'}[size] if signed else {1: 'B', 2: 'H', 4: 'i'}[size])
+
+
+def _wb(b, size, v, signed=True):
+    b += struct.pack('<' + ({1: 'b', 2: 'h', 4: 'i'}[size] if signed else {1: 'B', 2: 'H', 4: 'i'}[size]), v)
+
+
+def _read_part(path):
+    """Read a PMX written by write_pmx (vertex/bone/UV morphs, no rigid bodies or joints) into plain lists."""
+    r = _Rd(open(path, 'rb').read())
+    assert r.raw(4) == b'PMX ' and abs(r.u('f') - 2.0) < 1e-6 and r.u('B') == 8, path + ': not a PMX 2.0 file'
+    enc, nadd, vs, ts, ms, bs, mos, rs = r.u('8B')
+    assert enc == 0, path + ': only UTF-16 PMX is supported'
+    P = dict(nadd=nadd, rs=rs, head=[r.txt() for _ in range(4)])
+    wn = {0: 1, 1: 2, 2: 4, 3: 2, 4: 4}; wx = {0: 0, 1: 4, 2: 16, 3: 40, 4: 52}
+    P['verts'] = []
+    for _ in range(r.u('i')):
+        pre = r.raw(32 + 16 * nadd); t = r.u('B')
+        bl = [r.idx(bs) for _ in range(wn[t])]
+        P['verts'].append([pre, t, bl, r.raw(wx[t]), r.raw(4)])
+    n = r.u('i'); P['faces'] = list(struct.unpack_from('<%d%s' % (n, {1: 'B', 2: 'H', 4: 'i'}[vs]), r.d, r.p))
+    r.p += n * vs
+    P['tex'] = [r.txt() for _ in range(r.u('i'))]
+    P['mats'] = []
+    for _ in range(r.u('i')):
+        n1, n2 = r.txt(), r.txt(); pre = r.raw(16 + 12 + 4 + 12 + 1 + 16 + 4)
+        tex, sph, mode, tf = r.idx(ts), r.idx(ts), r.u('B'), r.u('B')
+        toon = r.u('B') if tf else r.idx(ts)
+        P['mats'].append([(n1, n2, pre, mode, tf), tex, sph, toon, r.txt(), r.u('i')])
+    P['bones'] = []
+    for _ in range(r.u('i')):
+        b = dict(n=r.txt(), ne=r.txt(), pos=r.raw(12), par=r.idx(bs), lay=r.u('i'), fl=r.u('H'))
+        fl = b['fl']; assert not fl & 0x2020, path + ': IK / external-parent bones are not supported'
+        b['tail'] = r.idx(bs) if fl & 1 else r.raw(12)
+        b['inh'] = (r.idx(bs), r.u('f')) if fl & 0x300 else None
+        b['axis'] = r.raw(12) if fl & 0x400 else None
+        b['local'] = r.raw(24) if fl & 0x800 else None
+        P['bones'].append(b)
+    P['morphs'] = []
+    for _ in range(r.u('i')):
+        n1, n2, pn, ty, c = r.txt(), r.txt(), r.u('B'), r.u('B'), r.u('i')
+        if ty == 1: offs = [(r.idx(vs, False), r.raw(12)) for _ in range(c)]
+        elif ty == 2: offs = [(r.idx(bs), r.raw(28)) for _ in range(c)]
+        elif 3 <= ty <= 7: offs = [(r.idx(vs, False), r.raw(16)) for _ in range(c)]
+        else: raise ValueError('%s: morph type %d is not supported' % (path, ty))
+        P['morphs'].append([n1, n2, pn, ty, offs])
+    P['frames'] = []
+    for _ in range(r.u('i')):
+        n1, n2, sp, c = r.txt(), r.txt(), r.u('B'), r.u('i')
+        P['frames'].append([n1, n2, sp, []])
+        items = P['frames'][-1][3]
+        for _ in range(c):
+            t = r.u('B'); items.append((t, r.idx(bs if t == 0 else mos)))
+    assert r.u('i') == 0 and r.u('i') == 0, path + ': rigid bodies / joints are not supported'
+    return P
+
+
+def merge(indir, name='scene', outdir=None, parts=None):
+    """Join <name>_morph_NN.pmx/.vmd chunk files in `indir` into <name>_morph.pmx/.vmd (+ a merged map CSV) in `outdir`.
+    Bones, vertices, morphs and display-frame items are renumbered; identical consecutive materials are joined. The result
+    is the same file a --chunk 0 conversion writes. Returns the merged PMX path."""
+    outdir = outdir or indir
+    parts = parts or sorted(glob.glob(os.path.join(indir, '%s_morph_[0-9][0-9].pmx' % name)))
+    if not parts:
+        raise SystemExit('no %s_morph_NN.pmx chunk files in %s' % (name, indir))
+    mname = name + '_morph'
+    P = [_read_part(p) for p in parts]
+    first = P[0]
+    verts, faces, texs, mats, bones, morphs, frames = [], [], [], [], [], [], {}
+    for k, (pa, pth) in enumerate(zip(P, parts)):
+        assert pa['nadd'] == first['nadd'], pth + ': different additional-UV count'
+        assert pa['bones'][0]['n'] == first['bones'][0]['n'] and pa['bones'][0]['pos'] == first['bones'][0]['pos'], \
+            pth + ': bone 0 differs, these are not chunks of one scene'
+        v0, m0 = len(verts), len(morphs); sh = len(bones) - 1 if k else 0     # bone j>0 -> j + sh
+        bm = lambda j: j if j <= 0 else j + sh
+        tmap = {}
+        for t in pa['tex']:
+            if t not in texs: texs.append(t)
+            tmap[len(tmap)] = texs.index(t)
+        tm = lambda j: j if j < 0 else tmap[j]
+        for pre, t, bl, ex, ed in pa['verts']:
+            verts.append([pre, t, [bm(j) for j in bl], ex, ed])
+        faces += [f + v0 for f in pa['faces']]
+        for (key, tex, sph, toon, memo, cnt) in pa['mats']:
+            tf = key[4]
+            m = [key, tm(tex), tm(sph), toon if tf else tm(toon), memo, cnt]
+            if mats and mats[-1][0] == key and mats[-1][1:5] == m[1:5]: mats[-1][5] += cnt
+            else: mats.append(m)
+        for i, b in enumerate(pa['bones']):
+            if k and i == 0: continue
+            b = dict(b); b['par'] = bm(b['par'])
+            if b['fl'] & 1: b['tail'] = bm(b['tail'])
+            if b['inh']: b['inh'] = (bm(b['inh'][0]), b['inh'][1])
+            bones.append(b)
+        for n1, n2, pn, ty, offs in pa['morphs']:
+            morphs.append([n1, n2, pn, ty, [(bm(i) if ty == 2 else i + v0, d) for i, d in offs]])
+        for n1, n2, sp, items in pa['frames']:
+            f = frames.setdefault((n1, n2, sp), [])
+            for t, i in items:
+                it = (t, bm(i) if t == 0 else i + m0)
+                if it not in f: f.append(it)
+    nv, vs, ts, ms, bs, mos = len(verts), idx_size(len(verts), True), idx_size(len(texs)), idx_size(len(mats)), \
+        idx_size(len(bones)), idx_size(len(morphs))
+    w = bytearray(b'PMX ' + struct.pack('<fB', 2.0, 8) + bytes([0, first['nadd'], vs, ts, ms, bs, mos, first['rs']]))
+    txt = lambda b: struct.pack('<i', len(b)) + b
+    total = sum(1 for b in bones) - 1
+    cm = first['head'][2].decode('utf-16-le')
+    cm = re.sub(r'\(\d+ objects\)', '(%d objects)' % total, cm)
+    cm = re.sub(r'Load \S+\.vmd', 'Load %s.vmd' % mname, cm)
+    nm_ = mname.encode('utf-16-le'); cb = cm.encode('utf-16-le')
+    w += txt(nm_) + txt(nm_) + txt(cb) + txt(cb)
+    w += struct.pack('<i', nv)
+    for pre, t, bl, ex, ed in verts:
+        w += pre + bytes([t])
+        for j in bl: _wb(w, bs, j)
+        w += ex + ed
+    w += struct.pack('<i', len(faces)) + struct.pack('<%d%s' % (len(faces), {1: 'B', 2: 'H', 4: 'i'}[vs]), *faces)
+    w += struct.pack('<i', len(texs)) + b''.join(txt(t) for t in texs)
+    w += struct.pack('<i', len(mats))
+    for (n1, n2, pre, mode, tf), tex, sph, toon, memo, cnt in mats:
+        w += txt(n1) + txt(n2) + pre; _wb(w, ts, tex); _wb(w, ts, sph); w += bytes([mode, tf])
+        if tf: w += bytes([toon])
+        else: _wb(w, ts, toon)
+        w += txt(memo) + struct.pack('<i', cnt)
+    w += struct.pack('<i', len(bones))
+    for b in bones:
+        w += txt(b['n']) + txt(b['ne']) + b['pos']; _wb(w, bs, b['par']); w += struct.pack('<iH', b['lay'], b['fl'])
+        if b['fl'] & 1: _wb(w, bs, b['tail'])
+        else: w += b['tail']
+        if b['inh']: _wb(w, bs, b['inh'][0]); w += struct.pack('<f', b['inh'][1])
+        if b['axis']: w += b['axis']
+        if b['local']: w += b['local']
+    w += struct.pack('<i', len(morphs))
+    for n1, n2, pn, ty, offs in morphs:
+        w += txt(n1) + txt(n2) + bytes([pn, ty]) + struct.pack('<i', len(offs))
+        for i, d in offs:
+            if ty == 2: _wb(w, bs, i)
+            else: _wb(w, vs, i, False)
+            w += d
+    w += struct.pack('<i', len(frames))
+    for (n1, n2, sp), items in frames.items():
+        w += txt(n1) + txt(n2) + bytes([sp]) + struct.pack('<i', len(items))
+        for t, i in items:
+            w += bytes([t]); _wb(w, bs if t == 0 else mos, i)
+    w += struct.pack('<ii', 0, 0)
+    os.makedirs(outdir, exist_ok=True)
+    pmx_path = os.path.join(outdir, mname + '.pmx'); open(pmx_path, 'wb').write(w)
+    # VMD: the morph keys of every chunk, in chunk order
+    keys, nvmd = bytearray(), 0
+    for pth in parts:
+        vp = pth[:-4] + '.vmd'
+        if not os.path.exists(vp):
+            print('  warning: %s has no .vmd next to it, its keys are not merged' % os.path.basename(pth)); continue
+        d = open(vp, 'rb').read()
+        assert struct.unpack_from('<I', d, 50)[0] == 0, vp + ': bone keys are not supported'
+        n, = struct.unpack_from('<I', d, 54); keys += d[58:58 + 23 * n]; nvmd += n
+    if nvmd:
+        with open(os.path.join(outdir, mname + '.vmd'), 'wb') as fp:
+            fp.write(sjis('Vocaloid Motion Data 0002', 30)); fp.write(sjis(mname, 20))
+            fp.write(struct.pack('<I', 0)); fp.write(struct.pack('<I', nvmd)); fp.write(keys)
+            fp.write(struct.pack('<III', 0, 0, 0))
+    # the map CSV with the model column pointing at the merged file
+    cp = os.path.join(indir, name + '_morph_map.csv')
+    if os.path.exists(cp):
+        with open(cp, encoding='utf-8-sig', newline='') as fp:
+            rows = list(csv.reader(fp))
+        mi = rows[0].index('model')
+        for r_ in rows[1:]: r_[mi] = mname
+        with open(os.path.join(outdir, name + '_morph_merged_map.csv'), 'w', encoding='utf-8-sig', newline='') as fp:
+            csv.writer(fp).writerows(rows)
+    # read the result back
+    R = _read_part(pmx_path)
+    assert (len(R['verts']), len(R['bones']), len(R['morphs'])) == (nv, len(bones), len(morphs))
+    assert sum(m[5] for m in R['mats']) == len(faces)
+    print('merged %d chunk files -> %s: %d objects, %d bones, %d morphs (%d keyed), %d vertices, %d triangles' % (
+        len(parts), os.path.basename(pmx_path), total, len(bones), len(morphs), nvmd, nv, len(faces) // 3))
+    return pmx_path
+
+
 if __name__ == '__main__':
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('scene'); ap.add_argument('outdir')
+    ap.add_argument('scene', nargs='?'); ap.add_argument('outdir', nargs='?')
     ap.add_argument('--scale', type=float, default=0.125)
     ap.add_argument('--name', default='scene')
     ap.add_argument('--marker', type=float, default=0.5, help='marker size in MMD units (carries the Scale morph)')
     ap.add_argument('--models', help='folder of converted models, to link objects to their PMX (as scene2pmx)')
     ap.add_argument('--frame', type=int, default=0, help='VMD frame the placement keys go on')
-    ap.add_argument('--chunk', type=int, default=0, help='objects per PMX/VMD pair (0 = one file); smaller files if MMD struggles')
+    ap.add_argument('--chunk', type=int, default=DEFAULT_CHUNK,
+                    help='objects per PMX/VMD pair (default %d; 0 = one big file, which MMD may hang on)' % DEFAULT_CHUNK)
+    ap.add_argument('--merge', action='store_true',
+                    help='after converting, also join the chunk files into one <name>_morph.pmx/.vmd (needs --chunk > 0)')
+    ap.add_argument('--merge-only', metavar='DIR', help='do not convert: join the <name>_morph_NN.pmx/.vmd chunk files in DIR')
     a = ap.parse_args()
-    sys.exit(1 if convert(a.scene, a.outdir, a.scale, a.name, a.marker, a.models, a.frame, a.chunk) >= 1e-4 else 0)
+    if a.merge_only:
+        merge(a.merge_only, a.name); sys.exit(0)
+    if not (a.scene and a.outdir):
+        ap.error('scene and outdir are required (or use --merge-only DIR)')
+    if a.merge and not a.chunk:
+        ap.error('--merge joins chunk files; with --chunk 0 the output is already one file')
+    err = convert(a.scene, a.outdir, a.scale, a.name, a.marker, a.models, a.frame, a.chunk)
+    if a.merge:
+        merge(a.outdir, a.name)
+    sys.exit(1 if err >= 1e-4 else 0)

@@ -175,6 +175,33 @@ scene.bin is the stage's JDrama object tree: nested groups of actors, each with 
 python tools/scene2pmx.py scene.bin outdir [--scale 0.125] [--name scene] [--models <folder of converted models>]
 ```
 
+## Texture animation as UV morphs + VMD (`--btk-mode uvmorph`)
+By default a `.btk` is baked into the effects (see above). With `--btk-mode uvmorph` (the default in `batch_bmd2mmd.py`; `--btk-shader` there goes back to baking) it becomes **PMX UV morphs plus `<name>_btk.vmd`** instead, so the animation lives on the MMD timeline: 30 fps, the same as J3D, frame N of the BTK is frame N in MMD.
+- A BTK drives a texture matrix `uv' = M*uv + t` (scale/rotate about a centre, then translate). Every term is linear in its own weight, so six morphs per animated matrix are exact: `a` = m00-1, `b` = m01, `c` = m10, `d` = m11-1 (scale and rotation), `u`, `v` = translation. The morph offsets are fixed per vertex ((u-cu), (v-cv), or 1); the VMD carries the weights.
+- Names: `UV<material>_<texmtx><uv channel><term><sign>`, e.g. `UV02_00u+`. UV channel 0 = TEX0 (the PMX UV, morph type 3), 1 = TEX1 (AddUV1, type 4), 2 = TEX2 (AddUV4, type 7). Weights are always 0..1: a larger value is folded into the morph's offsets, a negative one goes to the `-` morph. Constant parts (e.g. the sky's fixed 4x tiling) are a single key at frame 0.
+- The Hermite curves are sampled at every frame and thinned to the keys that keep the result within `--btk-tol` UV units (default 1e-4). The sky's scrolls ease in and out (zero tangents), so they need 100-200 keys per morph. `--btk-loops N` repeats the animation N times in the VMD.
+- The shader applies the identity for those matrices (the morphs move the UVs instead), so **load `<name>_btk.vmd`**; without it the textures are at the neutral, untransformed UVs. Matrices that are not plain UV transforms (env/projection mapping) stay baked in the shader, and `--btk-adduv-shader` keeps TEX1/TEX2 (additional UV) animations there too, in case your MMD ignores additional-UV morphs (types 4-7). Only the main UV morph is certain to be applied by MMD itself.
+- Every conversion reads the written PMX and VMD back, applies the weights the way MMD does (linear between keys) and compares with J3D's texture matrix at sampled frames; the result is printed (`read-back max UV error`). sky: 9 morphs, 1288 keys, 1.4e-05.
+
+## Scene morphs and VMD (`tools/scene2morph.py`)
+The same scene.bin placements as morphs instead of bones. **scene/scene_morph_01.pmx … scene_morph_08.pmx** (the scene, 50 objects per file; see below) each have one bone at the origin per placed object, a small arrow marker on it (the long tip is the object's +Y), and up to three morphs per object (only the ones that change something; empty or identity morphs are never written):
+- **`T###_<description>`** (Translation): a bone morph that moves the bone to the object's position.
+- **`R###_<description>`** (Rotation): a bone morph that rotates it by the object's rotation.
+- **`S###_<description>`** (Scale): a vertex morph on the marker that stretches it by the object's scale. PMX bone morphs can't scale, so the marker carries it.
+
+Weight 1.0 is the game value, 0 is neutral, and values in between blend. Same conversion as the rig (Z mirrored, x0.125, rotation S*R*S). Each **scene/scene_morph_NN.vmd** keys every morph that differs from neutral to 1.0 at frame 0, so loading a pair puts its objects where the game does. Load every PMX with its own VMD. **scene_morph_map.csv** maps each morph name to its object (MMD and VMD address names by their first 15 Shift-JIS bytes, so bones and morphs are named an index plus a truncated description, unique within those bytes).
+- 398 objects -> 556 morphs, all keyed. The 5 conductor manager nodes (`FruitsBoatManager`, `MonteMAManager`, `MonteMDManager`, `MonteWManager`, `EffectColumWaterManager`) have no transform; their payload is text. `scene2pmx.py` lets them through as ~0-scale objects, so `scene2morph.py` skips them.
+- Every run reads the PMX and VMD back, applies the morph weights the way MMD does and compares each marker vertex with the game transform (local vertex, scale, rotate, translate, then convert): max error 3.9e-07 (float32).
+- **Chunked by default.** One file with all 398 objects (399 bones, 556 morphs) makes MikuMikuDance hang on load, so the scene is written as PMX/VMD pairs of 50 objects (`--chunk 50`, the default: 8 pairs, `scene_morph_01` to `scene_morph_08`). `--chunk N` changes the size and `--chunk 0` writes one big file. `scene_morph_map.csv` lists which file each object is in. Load all the PMX files in one MMD project, each with its own VMD.
+- **Merging.** `--merge` also joins the chunk files just written into one `scene_morph.pmx` + `scene_morph.vmd` (plus `scene_morph_merged_map.csv`, the map with the model column pointing at the merged file). `--merge-only DIR` does the same for chunk files already in `DIR` (it only needs the `scene_morph_NN.pmx`/`.vmd` files, not `scene.bin`; add `--name` if the files aren't called `scene_...`). Bones, vertices, morphs and display-frame entries are renumbered, and the result is byte-for-byte what `--chunk 0` writes. The chunk files stay where they are. Only merge if you need one file: the merged scene is the one that hangs MMD.
+- `scene/scene_split/` holds the same 8 pieces as first split by hand from the single file: PMX only (no VMDs), with no additional UV channels (the scene markers use none), so they are smaller. Use the pairs in `scene/` unless you need the stripped files.
+
+```
+python tools/scene2morph.py scene.bin outdir [--scale 0.125] [--name scene] [--marker 0.5] [--chunk 50] [--merge] [--models <converted models>]
+python tools/scene2morph.py --merge-only DIR [--name scene]
+```
+It also writes the bone rig (`scene.pmx`, CSV, JSON), so pass `--models` to keep the model links. `build_all.sh` runs it, and `batch_bmd2mmd.py` converts a `scene.bin` found in its input folder (`--no-scene` skips it).
+
 ## MMD project (`delfino_plaza.pmm`, `tools/scene2pmm.py`)
 `delfino_plaza.pmm` is a MikuMikuDance project ("Polygon Movie maker 0002") that loads the stage, the sun billboard and every scene object with a converted model, **105 models** in total:
 - **Stage:** sky (at the scene's Sky position), sun billboard, map, sea, seaindirect.
@@ -278,8 +305,15 @@ Included in bti_pmx/: flagmonte, flagredsun and flagwhite (flags with wave), and
 `sh tools/build_all.sh <folder with the game files> <outdir>` regenerates every model, texture, shader, .emd and the scene rig in one go. Files are matched by name (map.bmd, sky.bmt, sea.btk, scene.bin ...).
 
 ## Re-running
+To convert a whole folder of `.bmd` files (recursively), keeping the BMD normals and checking each written PMX against its source:
 ```
-python tools/bmd2mmd.py some_model.bmd outdir --name name [--scale 0.125] [--bmt some_model.bmt] [--btk anim.btk ...] [--tex dds|png]
+python tools/batch_bmd2mmd.py <input folder> <outdir> [--scale 0.125] [--tex dds|png] [-v]
+```
+A same-named `.bmt` / `.btk` next to a model is applied automatically. A `scene.bin` is converted too: it is looked for in the input folder, then up to 4 folders above it (in the game's layout it sits above the model folders), or give it with `--scene path/to/scene.bin`; `--no-scene` skips it. Failures don't stop the batch; see `batch_log.txt`.
+
+One model at a time:
+```
+python tools/bmd2mmd.py some_model.bmd outdir --name name [--scale 0.125] [--bmt some_model.bmt] [--btk anim.btk ...] [--btk-mode shader|uvmorph] [--tex dds|png]
        [--billboard JOINT=MODE ...] [--normalize-normals] [--smooth-angle DEG] [--mmd-unlit auto|all|none] [--sky|--no-sky]
 python tools/bti2png.py *.bti -o outdir [--format dds|png]   (DDS by default)
 python tools/sun2pmx.py scene.bin package_dir [--texture sun.bti]
