@@ -1,10 +1,11 @@
 """batch_bmd2mmd: convert every .bmd in a folder (recursively) to PMX with bmd2mmd.
-A scene.bin found there is converted too (scene2morph: PMX with Translation/Rotation/Scale morphs + VMD), after the models.
+A scene.bin found there (or in a folder above it, or given with --scene) is converted too (scene2morph: PMX with Translation/Rotation/Scale morphs + VMD), after the models.
 
 usage: python batch_bmd2mmd.py <input folder or .bmd> <outdir> [--scale 0.125] [--tex dds|png]
 
 Output: <outdir>/<sub folders of input>/<model>/<model>.pmx (plus tex/, fx/, .emd).
-A <model>.bmt or <model>.btk next to a .bmd is applied automatically.
+A <model>.bmt or <model>.btk next to a .bmd is applied automatically. A .btk becomes PMX UV morphs plus
+<model>_btk.vmd (add --btk-shader to bake it into the effects instead).
 
 Normals: the BMD's own VTX1 normals are always kept (never renormalised). After each
 conversion the written .pmx is read back and compared with normals re-derived from the .bmd.
@@ -38,6 +39,29 @@ def find_models(src, name=None):
         out += [(os.path.join(root, f), '' if rel == '.' else rel)
                 for f in sorted(files) if (f.lower() == name if name else f.lower().endswith(ext))]
     return out
+
+
+def find_scene(src, explicit=None, levels=4):
+    """scene.bin: the --scene file, else any below src, else in the folders above it (in the game's folder layout it
+    sits next to or above the model folders). Returns [(path, relative folder)]."""
+    if explicit:
+        if not os.path.isfile(explicit):
+            sys.exit('--scene file not found: %s' % explicit)
+        return [(explicit, '')]
+    below = find_models(src, 'scene.bin')
+    if below:
+        return below
+    d = os.path.abspath(src if os.path.isdir(src) else os.path.dirname(src))
+    for _ in range(levels):
+        hit = next((f for f in os.listdir(d) if f.lower() == 'scene.bin' and os.path.isfile(os.path.join(d, f))), None)
+        if hit:
+            say('scene.bin found above the input folder: %s' % os.path.join(d, hit))
+            return [(os.path.join(d, hit), '')]
+        parent = os.path.dirname(d)
+        if parent == d:
+            break
+        d = parent
+    return []
 
 
 def companion(path, ext):
@@ -121,12 +145,15 @@ def main():
     ap.add_argument('--scale', type=float, default=0.125)
     ap.add_argument('--tex', choices=['dds', 'png'], default='dds')
     ap.add_argument('--smooth-angle', type=float, default=60.0, help='only for geometry without BMD normals')
+    ap.add_argument('--scene', metavar='SCENE.BIN', help='scene.bin to convert (default: found in the input folder or up to 4 folders above it)')
     ap.add_argument('--no-scene', action='store_true', help='skip scene.bin')
+    ap.add_argument('--btk-shader', action='store_true', help='bake .btk into the shaders instead of UV morphs + VMD')
+    ap.add_argument('--btk-loops', type=int, default=1, help='times the .btk animation repeats in its VMD')
     ap.add_argument('-v', '--verbose', action='store_true', help='show the full converter output')
     a = ap.parse_args()
 
     models = find_models(a.input)
-    scenes = [] if a.no_scene else find_models(a.input, 'scene.bin')
+    scenes = [] if a.no_scene else find_scene(a.input, a.scene)
     if not models and not scenes:
         sys.exit('no .bmd or scene.bin files found in %s' % a.input)
     os.makedirs(a.outdir, exist_ok=True)
@@ -143,7 +170,8 @@ def main():
                 with contextlib.redirect_stdout(buf):
                     _, _, V = bmd2mmd.convert(
                         path, out, a.scale, name, bmt=bmt, btks=[btk] if btk else [], tex_format=a.tex,
-                        smooth_angle=a.smooth_angle, normalize_normals=False, **PRESETS.get(name.lower(), {}))
+                        smooth_angle=a.smooth_angle, normalize_normals=False,
+                        btk_mode='shader' if a.btk_shader else 'uvmorph', btk_loops=a.btk_loops, **PRESETS.get(name.lower(), {}))
                 # a fresh parse, so the check does not share state with the conversion
                 bmd = j3d.BMD(path)
                 game, generated, bad, worst = check_normals(bmd, V, os.path.join(out, name + '.pmx'), a.scale)
@@ -152,6 +180,11 @@ def main():
                 verdict = 'MISMATCH (%d vertices)' % bad if bad else (
                     'ok' if game else 'NO NORMALS IN THIS BMD (all normals generated)')
                 status = '%s  game normals %d, generated %d, max diff %.1e' % (verdict, game, generated, worst)
+                btk_line = next((l.strip() for l in buf.getvalue().splitlines() if 'BTK ->' in l), None)
+                if btk_line:
+                    status += '  | ' + btk_line
+                    if 'MISMATCH' in btk_line:
+                        mismatched.append(label)
                 if bmd.vtx_formats.get(10, (0,))[0] != 0:
                     status += '  WARNING: NBT normal format, which j3d.py does not decode properly'
                     mismatched.append(label)
@@ -171,7 +204,7 @@ def main():
                 with contextlib.redirect_stdout(buf):
                     err = scene2morph.convert(path, os.path.join(a.outdir, rel, 'scene'), a.scale,
                                               models_dir=a.outdir)
-                status = 'ok  %s' % buf.getvalue().strip().splitlines()[-2 if 'skipped' in buf.getvalue() else -1]
+                status = 'ok  %s' % next(l for l in buf.getvalue().splitlines() if 'PMX file' in l)
                 if err >= 1e-4:
                     mismatched.append(label); status = 'MISMATCH  ' + status
             except (Exception, SystemExit) as e:

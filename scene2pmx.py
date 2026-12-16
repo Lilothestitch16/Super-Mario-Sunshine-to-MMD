@@ -80,6 +80,14 @@ def rot_matrix(deg):
     return Rz @ Ry @ Rx
 
 
+def csv_clean(x):
+    """control characters (NUL from binary payloads, newlines) make csv.writer raise 'need to escape, but no
+    escapechar set' on older Pythons; keep every other character"""
+    if not isinstance(x, str):
+        return x
+    return ''.join(' ' if c in '\t\r\n' else c for c in x if c >= ' ' and c != '\x7f' or c in '\t\r\n')
+
+
 def convert(path, outdir, scale=0.125, name='scene', models_dir=None):
     root = sms_scene.load(path)
     os.makedirs(outdir, exist_ok=True)
@@ -180,9 +188,9 @@ def convert(path, outdir, scale=0.125, name='scene', models_dir=None):
                      'mmd_x', 'mmd_y', 'mmd_z'])
         for r in rows:
             m = S @ np.asarray(r['pos']) * scale
-            wr.writerow([r['bone'], r['type'], r['desc'], r['character'], r['model'], r['converted_model'], r['group'],
+            wr.writerow([csv_clean(v) for v in [r['bone'], r['type'], r['desc'], r['character'], r['model'], r['converted_model'], r['group'],
                          *[round(x, 3) for x in r['pos']], *[round(x, 3) for x in r['rot']],
-                         *[round(x, 4) for x in r['scale']], *[round(x, 3) for x in m]])
+                         *[round(x, 4) for x in r['scale']], *[round(x, 3) for x in m]]])
     print('%s: %d objects -> %d bones, %d display frames -> %s' % (os.path.basename(path), len(rows), len(bones), len(fr_list), pmx_path))
     return rows, bones
 

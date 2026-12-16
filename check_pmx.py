@@ -41,10 +41,12 @@ def read_pmx(path):
     for _ in range(nmo):
         mn = s(); s(); panel = d[o]; typ = d[o + 1]; o += 2
         cnt, = struct.unpack_from('<i', d, o); o += 4
-        tg = []; op = None; vals = ()
+        tg = []; op = None; vals = [] if typ in (3, 4, 5, 6, 7) else ()
         for _ in range(cnt):
             if typ == 1:
                 tg.append(i(vs, False)); o += 12
+            elif typ in (3, 4, 5, 6, 7):        # UV morphs: vertex, vec4
+                tg.append(i(vs, False)); vals.append(struct.unpack_from('<4f', d, o)); o += 16
             elif typ == 2:                      # bone morph: bone, translation, quaternion
                 tg.append(i(bs)); o += 28
             else:

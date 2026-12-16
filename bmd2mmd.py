@@ -15,7 +15,7 @@ usage: python bmd2mmd.py model.bmd outdir [--scale 0.08] [--name NAME]
 import os, sys, math, struct, argparse, re
 import numpy as np
 from PIL import Image
-import j3d, gxtex, j3danim, dds
+import j3d, gxtex, j3danim, dds, btk_morph
 
 # ======================================================================= PMX
 class PMXWriter:
@@ -111,6 +111,13 @@ def write_pmx(path, model):
             w.p('i', len(mo['offsets']))
             for bi, t, q in mo['offsets']:
                 w.idx(bs, int(bi)); w.p('3f', *t); w.p('4f', *q)
+            continue
+        if mo.get('type', 8) in (3, 4, 5, 6, 7):   # UV morph (3 = UV, 4-7 = additional UV1-4): offsets = (vertex, (x, y, z, w))
+            w.s(mo['name']); w.s(mo.get('name_en', mo['name'])); w.p('B', mo.get('panel', 4)); w.p('B', mo['type'])
+            w.p('i', len(mo['offsets']))
+            vfmt = {1: 'B', 2: 'H', 4: 'i'}[vs]
+            for vi, d4 in mo['offsets']:
+                w.p(vfmt, int(vi)); w.p('4f', *d4)
             continue
         if mo.get('type', 8) == 1:      # vertex morph
             w.s(mo['name']); w.s(mo.get('name_en', mo['name'])); w.p('B', mo.get('panel', 4)); w.p('B', 1)
@@ -540,7 +547,8 @@ def safe_ident(s):
 
 
 class MatGen:
-    def __init__(self, bmd, mi, pmx_index, tex_files, anims=None, kalpha_morphs=(), prefix=None, bb=None):
+    def __init__(self, bmd, mi, pmx_index, tex_files, anims=None, kalpha_morphs=(), prefix=None, bb=None, uvmorph=()):
+        self.uvmorph = set(uvmorph)   # texture matrices animated by UV morphs: the shader applies identity for them
         self.kalpha_morphs = [(k, n) for k, n in kalpha_morphs if uses_konst_alpha(bmd.materials[mi], k)]
         self.anims = anims or {}   # texmtx index -> BTK anim
         self.uses_scene = False
@@ -589,6 +597,9 @@ class MatGen:
                         line += '\n    { float3 r0, r1; %sAnimTexMtx%d(SMS_AnimFrame(%d), r0, r1);' % (self.P, k, self.anims[k]['duration'])
                         line += '\n      tc[%d] = SMS_TexMtx(tc[%d], r0, r1, %sTexScroll%d); }' % (i, i, self.P, k)
                         mtxdesc += '  + BTK animation (%d frames)' % self.anims[k]['duration']
+                    elif k in self.uvmorph:
+                        line += '\n    tc[%d] = SMS_TexMtx(tc[%d], float3(1,0,0), float3(0,1,0), %sTexScroll%d);' % (i, i, self.P, k)
+                        mtxdesc += '  -> BTK animation is in the PMX UV morphs (identity here)'
                     else:
                         line += '\n    tc[%d] = SMS_TexMtx(tc[%d], %s, %s, %sTexScroll%d);' % (
                             i, i, fv(r0), fv(r1), self.P, k)
@@ -1242,7 +1253,9 @@ def parse_bb_overrides(items):
 
 
 def convert(path, outdir, scale, name, bmt=None, btks=(), tex_format='dds', kalpha_morphs=(), scale_morphs=(),
-            billboard=None, normalize_normals=False, smooth_angle=60.0, mmd_unlit='auto', sky=None):
+            billboard=None, normalize_normals=False, smooth_angle=60.0, mmd_unlit='auto', sky=None,
+            btk_mode='shader', btk_loops=1, btk_tol=1e-4, btk_adduv=True):
+    """btk_mode 'shader' bakes .btk into the effects; 'uvmorph' turns it into PMX UV morphs plus <name>_btk.vmd"""
     bmd = j3d.BMD(path)
     if bmt:
         j3d.apply_bmt(bmd, bmt)
@@ -1253,7 +1266,7 @@ def convert(path, outdir, scale, name, bmt=None, btks=(), tex_format='dds', kalp
     for btk in btks:
         A = j3danim.parse_btk(btk)
         for an in A['anims']:
-            an['duration'] = A['duration']
+            an['duration'] = A['duration']; an['loop'] = A['loop']
             anims.setdefault(an['material'], {})[an['texmtx']] = an
         print('  applied texture animation %s (%d frames, %d texmtx tracks)' % (os.path.basename(btk), A['duration'], len(A['anims'])))
     os.makedirs(outdir, exist_ok=True)
@@ -1284,6 +1297,16 @@ def convert(path, outdir, scale, name, bmt=None, btks=(), tex_format='dds', kalp
 
     # ---- geometry
     V, shape_tris = build_geometry(bmd, scale, normalize_normals, smooth_angle)
+
+    # ---- .btk as UV morphs: the animation moves out of the shaders into PMX morphs + a VMD
+    uvm_morphs, uvm_keys, uvm_specs, uvm_ks = [], [], [], {}
+    if btk_mode == 'uvmorph' and anims:
+        uvm_morphs, uvm_keys, uvm_ks, uvm_specs, notes = btk_morph.build(bmd, V, anims, TG_SRC, btk_loops, btk_tol, btk_adduv)
+        for mat_name, ks in uvm_ks.items():
+            for k in ks:
+                del anims[mat_name][k]
+        for n_ in notes:
+            print('  btk: ' + n_)
 
     # ---- material order: OPA (flag 1) -> EDGE (2) -> XLU (4), INF1 order inside each
     inf_order = []
@@ -1464,7 +1487,7 @@ def convert(path, outdir, scale, name, bmt=None, btks=(), tex_format='dds', kalp
            V['clr0'],                                               # AddUV2: CLR0 vertex colour
            ch1,                                                     # AddUV3: light channel 1
            np.column_stack([V['uv1'][:, 2:4], ch0[:, 2:4]])]       # AddUV4: TEX2 | ch0.ba
-    morphs = []
+    morphs = list(uvm_morphs)
     for k in kalpha_morphs:
         targets = [pi for pi, mi in enumerate(mat_order) if uses_konst_alpha(bmd.materials[mi], k)]
         if targets:
@@ -1495,6 +1518,12 @@ def convert(path, outdir, scale, name, bmt=None, btks=(), tex_format='dds', kalp
     pmx_path = os.path.join(outdir, name + '.pmx')
     write_pmx(pmx_path, model)
     print('  PMX: %d verts, %d tris, %d materials, %d textures -> %s' % (len(V['pos']), len(faces), len(pmx_mats), len(pmx_tex), pmx_path))
+    if uvm_morphs:
+        vmd_path = os.path.join(outdir, name + '_btk.vmd')
+        btk_morph.write_vmd(vmd_path, name, uvm_keys)
+        err = btk_morph.verify(pmx_path, vmd_path, uvm_specs)
+        print('  BTK -> %d UV morphs, %d keys -> %s; read-back max UV error %.1e%s' % (
+            len(uvm_morphs), len(uvm_keys), vmd_path, err, '' if err < 1.5 * btk_tol else '  MISMATCH'))
 
     # ---- shaders
     open(os.path.join(outdir, 'fx', 'sub', 'SMS_Common.fxsub'), 'w', encoding='utf-8').write(COMMON_FXSUB)
@@ -1532,7 +1561,8 @@ def convert(path, outdir, scale, name, bmt=None, btks=(), tex_format='dds', kalp
         m = bmd.materials[mi]
         bb = dict(chain=[(mc, jnames[a_], rest_axes(a_)) for mc, a_ in bb_chain(ji, gm)],
                   bone=jnames[ji], game=BB_MODES[gm], file='fx/' + bb_file)
-        g = MatGen(bmd, mi, pi, tex_files, anims.get(m['name']), kalpha_morphs, prefix=sub_prefix(mi, ji, gm), bb=bb)
+        g = MatGen(bmd, mi, pi, tex_files, anims.get(m['name']), kalpha_morphs, prefix=sub_prefix(mi, ji, gm), bb=bb,
+                   uvmorph=uvm_ks.get(m['name'], ()))
         code, used = g.fxsub('../tex/')
         base = sub_base(mi, ji, gm)
         open(os.path.join(outdir, 'fx', 'sub', base + '.fxsub'), 'w', encoding='utf-8').write(code)
@@ -1564,6 +1594,12 @@ if __name__ == '__main__':
     ap.add_argument('--scale-morphs', nargs='+', default=[], metavar='JOINT',
                     help='add per-axis vertex morphs JOINT_sx/_sy/_sz (or "all") so bck2vmd can drive joint scale')
     ap.add_argument('--btk', action='append', default=[], help='.btk texture animation(s) to bake into the shaders')
+    ap.add_argument('--btk-mode', choices=('shader', 'uvmorph'), default='shader',
+                    help='shader: bake the .btk into the effects (default). uvmorph: PMX UV morphs + <name>_btk.vmd that plays them')
+    ap.add_argument('--btk-loops', type=int, default=1, help='uvmorph: times the animation repeats in the VMD')
+    ap.add_argument('--btk-tol', type=float, default=1e-4, help='uvmorph: largest UV error allowed when thinning VMD keys')
+    ap.add_argument('--btk-adduv-shader', action='store_true',
+                    help='uvmorph: keep animations of TEX1/TEX2 (additional UV) in the shader instead of additional-UV morphs')
     ap.add_argument('--bmt', help='optional .bmt material table that overrides the model\'s MAT3/TEX1')
     ap.add_argument('--billboard', action='append', default=[], metavar='JOINT=MODE',
                     help='bone billboard setting: Off, Standard, StandardPerspective, Rotation, RotationPerspective, '
@@ -1584,4 +1620,4 @@ if __name__ == '__main__':
     a = ap.parse_args()
     convert(a.bmd, a.outdir, a.scale, a.name or os.path.splitext(os.path.basename(a.bmd))[0], a.bmt, a.btk, a.tex,
             a.kalpha_morph, a.scale_morphs, parse_bb_overrides(a.billboard), a.normalize_normals, a.smooth_angle,
-            a.mmd_unlit, a.sky)
+            a.mmd_unlit, a.sky, a.btk_mode, a.btk_loops, a.btk_tol, not a.btk_adduv_shader)
