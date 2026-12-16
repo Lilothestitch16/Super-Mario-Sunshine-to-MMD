@@ -24,7 +24,7 @@ ALIASES = {'woodbox': 'kibako', 'belldolpictv': 'belldolpic', 'belldolpicpolice'
 
 def lstr(p, o):
     n, = struct.unpack_from('>H', p, o)
-    return p[o + 2:o + 2 + n].decode('shift_jis', 'replace'), o + 2 + n
+    return p[o + 2:o + 2 + n].decode('shift_jis', 'replace').replace('\0', ''), o + 2 + n
 
 
 def plausible(f):

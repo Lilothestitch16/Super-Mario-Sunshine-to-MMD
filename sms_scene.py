@@ -11,9 +11,10 @@ import struct
 def be(fmt, d, o): return struct.unpack_from('>' + fmt, d, o)
 
 def rstr(d, o):
+    # NUL padding in the file's strings: older Pythons' csv writer raises "need to escape, but no escapechar set" on a NUL
     h, n = be('HH', d, o)
     s = d[o + 4:o + 4 + n]
-    return s.decode('shift_jis', 'replace'), o + 4 + n
+    return s.decode('shift_jis', 'replace').replace('\0', ''), o + 4 + n
 
 def try_children(d, o, end, depth):
     if o + 4 > end: return None
