@@ -5,11 +5,11 @@ Every placed object in the JDrama scene tree becomes a bone at its position
 its rotation stored as the bone's local axes and its tail pointing along the
 object's local +Y.  Groups become parent bones, so the tree is preserved and
 each IdxGroup gets its own display frame.  Mario spawn points and lights are
-included.  A CSV/JSON sidecar lists type, description, model name, position,
+included.  Coins, lights, Shine Sprites and the Ambient Group are left out by default (see EXCLUDE / --exclude).  A CSV/JSON sidecar lists type, description, model name, position,
 rotation (degrees) and scale for every object, plus which converted model
 folder (if any) the object uses.
 
-usage: scene2pmx.py scene.bin outdir [--scale 0.125] [--name scene] [--models DIR]
+usage: scene2pmx.py scene.bin outdir [--scale 0.125] [--name scene] [--models DIR] [--exclude coins,lights,shines,ambient|none]
 """
 import os, sys, math, json, csv, struct, argparse
 import numpy as np
@@ -20,6 +20,31 @@ S = np.diag([1.0, 1.0, -1.0])
 TYPE_LINKS = {'effectpinnafunsui': 'ms_pinna_funsui'}   # objects without a model name -> converted asset
 ALIASES = {'woodbox': 'kibako', 'belldolpictv': 'belldolpic', 'belldolpicpolice': 'belldolpic',
            'billboard_sun': 'billboardsun', 'chipshine': 'chip_shine_model1'}
+
+
+# Object categories that can be left out of the rig (and of scene2morph's morph files), by scene.bin object type.
+EXCLUDE_TYPES = {
+    'coins': {'Coin', 'CoinBlue', 'CoinRed'},     # yellow (incl. invisible_coin), blue and red coins
+    'lights': {'Light'},                           # the Light Group's light positions
+    'shines': {'Shine'},                           # Shine Sprites (not MonumentShine / the ChipShine picture)
+    'ambient': {'AmbAry', 'AmbColor'},             # the Ambient Group (AmbAry) and its ambient colours: no transform
+}
+DEFAULT_EXCLUDE = ('coins', 'lights', 'shines', 'ambient')
+
+
+def parse_exclude(txt):
+    """'coins,lights' / 'none' / 'all' -> tuple of category names"""
+    txt = (txt or '').strip().lower()
+    if txt in ('', 'none'):
+        return ()
+    if txt == 'all':
+        return tuple(EXCLUDE_TYPES)
+    cats = tuple(c.strip() for c in txt.split(',') if c.strip())
+    bad = [c for c in cats if c not in EXCLUDE_TYPES]
+    if bad:
+        raise SystemExit('--exclude: unknown categor%s %s (choose from %s, or none/all)' % (
+            'y' if len(bad) == 1 else 'ies', ', '.join(bad), ', '.join(EXCLUDE_TYPES)))
+    return cats
 
 
 def lstr(p, o):
@@ -80,8 +105,12 @@ def rot_matrix(deg):
     return Rz @ Ry @ Rx
 
 
-def convert(path, outdir, scale=0.125, name='scene', models_dir=None):
+def convert(path, outdir, scale=0.125, name='scene', models_dir=None, exclude=DEFAULT_EXCLUDE):
+    """exclude: categories of EXCLUDE_TYPES to leave out (default coins, lights, Shine Sprites; () keeps everything).
+    Groups that only held excluded objects are dropped too."""
     root = sms_scene.load(path)
+    skip_types = set().union(*(EXCLUDE_TYPES[c] for c in exclude)) if exclude else set()
+    excluded = {}
     os.makedirs(outdir, exist_ok=True)
     known_models = {}
     if models_dir and os.path.isdir(models_dir):
@@ -119,14 +148,24 @@ def convert(path, outdir, scale=0.125, name='scene', models_dir=None):
         return bi
 
     def visit(n, parent, frame, path_desc):
+        if n['type'] in skip_types:              # an excluded group goes with everything in it
+            for c, _ in sms_scene.walk(n):
+                excluded[c['type']] = excluded.get(c['type'], 0) + 1
+            return
         if n['children']:
-            bi = len(bones)
+            bi = len(bones); nrows = len(rows); nexcl = sum(excluded.values()); used0 = dict(used)
             bones.append(dict(name=uniq(n['desc'] or n['type']), name_en=n['type'],
                               pos=np.zeros(3) if parent < 0 else bones[parent]['pos'], parent=parent))
             fr = n['desc'] if n['type'] == 'IdxGroup' else frame
             frames.setdefault(fr, []).append(bi)
             for c in n['children']:
                 visit(c, bi, fr, path_desc + [n['desc']])
+            if parent >= 0 and len(rows) == nrows and sum(excluded.values()) > nexcl:
+                # the group held only excluded objects: drop its bone(s) as well
+                del bones[bi:]
+                for k in frames:
+                    frames[k] = [b for b in frames[k] if b < bi]
+                used.clear(); used.update(used0)
             return
         if n['type'] == 'MarioPositionObj':
             for e in mario_positions(n):
@@ -155,14 +194,14 @@ def convert(path, outdir, scale=0.125, name='scene', models_dir=None):
 
     # PMX needs geometry to load reliably: one invisible triangle on the centre bone
     V = dict(pos=np.array([[0, 0, 0], [0.01, 0, 0], [0, 0.01, 0]]), nrm=np.tile([0, 0, -1.0], (3, 1)),
-             uv=np.zeros((3, 2)), add=[np.ones((3, 4)), np.ones((3, 4)), np.ones((3, 4)), np.ones((3, 4))], bone=np.zeros(3, int))
+             uv=np.zeros((3, 2)), add=[], bone=np.zeros(3, int))
     mat = dict(name='dummy', name_en='dummy', diffuse=(1, 1, 1, 0), ambient=(0, 0, 0), flags=0, tex=-1,
                memo='invisible placeholder so the bone-only rig loads', nidx=3)
     for bo in bones:
         bo.setdefault('name_en', bo['name'])
     fr_list = [(k, k, v) for k, v in frames.items() if v]
     model = dict(name=name, comment='Object placements from %s (%d objects). Bones = positions; local axes = rotation.' % (
-        os.path.basename(path), len(rows)), verts=V, n_adduv=4, faces=np.array([0, 1, 2]), materials=[mat],
+        os.path.basename(path), len(rows)), verts=V, n_adduv=0, faces=np.array([0, 1, 2]), materials=[mat],
         bones=bones, textures=[], frames=fr_list)
     # write_pmx uses bone['name'] for both names; patch English names in
     pmx_path = os.path.join(outdir, name + '.pmx')
@@ -184,7 +223,34 @@ def convert(path, outdir, scale=0.125, name='scene', models_dir=None):
                          *[round(x, 3) for x in r['pos']], *[round(x, 3) for x in r['rot']],
                          *[round(x, 4) for x in r['scale']], *[round(x, 3) for x in m]])
     print('%s: %d objects -> %d bones, %d display frames -> %s' % (os.path.basename(path), len(rows), len(bones), len(fr_list), pmx_path))
+    if excluded:
+        print('  left out %d objects (%s): %s' % (sum(excluded.values()), ', '.join(exclude),
+                                                  ', '.join('%d %s' % (v, k) for k, v in sorted(excluded.items()))))
     return rows, bones
+
+
+def strip_additional_uv(path, out=None):
+    """Rewrite a PMX 2.0 without its additional UV channels (header count -> 0, 16 bytes per channel dropped from every
+    vertex). Nothing else changes. For scene rigs/markers made before those files stopped carrying the 4 package-wide
+    channels, which they never use. Returns how many channels were removed."""
+    d = bytearray(open(path, 'rb').read())
+    assert d[:4] == b'PMX ' and d[8] == 8, 'not a PMX 2.0 file'
+    nadd, bs = d[10], d[14]
+    if not nadd:
+        return 0
+    o = 9 + d[8]
+    for _ in range(4):
+        o += 4 + struct.unpack_from('<i', d, o)[0]
+    nv, = struct.unpack_from('<i', d, o); o += 4
+    w = bytearray(d[:o])
+    for _ in range(nv):
+        w += d[o:o + 32]; o += 32 + 16 * nadd
+        t = d[o]; n = {0: bs, 1: 2 * bs + 4, 2: 4 * bs + 16, 3: 2 * bs + 4 + 36, 4: 4 * bs + 16}[t]
+        w += d[o:o + 1 + n + 4]; o += 1 + n + 4          # deform, its bones/weights, edge scale
+    w += d[o:]
+    w[10] = 0
+    open(out or path, 'wb').write(w)
+    return nadd
 
 
 if __name__ == '__main__':
@@ -193,5 +259,8 @@ if __name__ == '__main__':
     ap.add_argument('--scale', type=float, default=0.125)
     ap.add_argument('--name', default='scene')
     ap.add_argument('--models', help='folder of converted models, to link objects to their PMX')
+    ap.add_argument('--exclude', default=','.join(DEFAULT_EXCLUDE), metavar='CATS',
+                    help='object categories to leave out: comma list of %s, or none / all (default: %s)' % (
+                        ', '.join(EXCLUDE_TYPES), ','.join(DEFAULT_EXCLUDE)))
     a = ap.parse_args()
-    convert(a.scene, a.outdir, a.scale, a.name, a.models)
+    convert(a.scene, a.outdir, a.scale, a.name, a.models, parse_exclude(a.exclude))

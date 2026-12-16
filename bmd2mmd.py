@@ -128,10 +128,12 @@ def write_pmx(path, model):
             continue
         w.s(mo['name']); w.s(mo.get('name_en', mo['name'])); w.p('B', mo.get('panel', 4)); w.p('B', 8)
         w.p('i', len(mo['materials']))
+        dmul = mo.get('diffuse_mul', (1, 1, 1, 1))     # hide morphs: alpha x0, so plain MMD (no MME) hides it as well
+        emul = mo.get('edge_mul', (1, 1, 1, 1))
         for mi in mo['materials']:
             w.idx(ms, mi); w.p('B', 0)
-            w.p('4f', 1, 1, 1, 1); w.p('3f', 1, 1, 1); w.p('f', 1); w.p('3f', 1, 1, 1)
-            w.p('4f', 1, 1, 1, 1); w.p('f', 1); w.p('4f', 1, 1, 1, 1); w.p('4f', 1, 1, 1, 1); w.p('4f', 1, 1, 1, 1)
+            w.p('4f', *dmul); w.p('3f', 1, 1, 1); w.p('f', 1); w.p('3f', 1, 1, 1)
+            w.p('4f', *emul); w.p('f', 1); w.p('4f', 1, 1, 1, 1); w.p('4f', 1, 1, 1, 1); w.p('4f', 1, 1, 1, 1)
     frames = model.get('frames')
     if frames is not None:
         w.p('i', 2 + len(frames))
@@ -547,7 +549,9 @@ def safe_ident(s):
 
 
 class MatGen:
-    def __init__(self, bmd, mi, pmx_index, tex_files, anims=None, kalpha_morphs=(), prefix=None, bb=None, uvmorph=()):
+    def __init__(self, bmd, mi, pmx_index, tex_files, anims=None, kalpha_morphs=(), prefix=None, bb=None, uvmorph=(),
+                 hide_morphs=()):
+        self.hide_morphs = list(hide_morphs)   # PMX material morph names that hide this material (CONTROLOBJECT weight)
         self.uvmorph = set(uvmorph)   # texture matrices animated by UV morphs: the shader applies identity for them
         self.kalpha_morphs = [(k, n) for k, n in kalpha_morphs if uses_konst_alpha(bmd.materials[mi], k)]
         self.anims = anims or {}   # texmtx index -> BTK anim
@@ -818,6 +822,9 @@ class MatGen:
             L.append('static const float4 %sTEVREG%d = %s;  // s10 %s' % (P, i, fv([x / 255 for x in c]), c))
         for k, mname in self.kalpha_morphs:
             L.append('float %sMorphK%dA : CONTROLOBJECT < string name = "(self)"; string item = "%s"; >;' % (P, k, mname))
+        for k, hname in enumerate(self.hide_morphs):
+            L.append('float %sHide%d : CONTROLOBJECT < string name = "(self)"; string item = "%s"; >;   // hide morph' % (P, k, hname))
+        hidew = 'saturate(%s)' % ' + '.join('%sHide%d' % (P, k) for k in range(len(self.hide_morphs))) if self.hide_morphs else None
         for k, tm in enumerate(m['texmtx']):
             if tm is not None:
                 L.append('float2 %sTexScroll%d < string UIName = "%s scroll%d"; string UIWidget = "Spinner"; float UIStep = 0.01; > = float2(0, 0);' % (P, k, m['name'][:20], k))
@@ -871,6 +878,8 @@ class MatGen:
         L.append('    Out.Pos = mul(In.Pos, WorldViewProjMatrix);')
         L.append('    Out.WPos = mul(In.Pos, WorldMatrix).xyz;')
         L.append('    Out.ScrPos = Out.Pos;')
+        if hidew:
+            L.append('    if (%s >= 0.999) Out.Pos = SMS_HIDDEN_POS;   // hide morph at 1: no geometry at all' % hidew)
         L.append('    float4 vc0 = SMS_VertexColor(In.AddUV2);')
         L.append('    float4 vc1 = vc0;   // no CLR1 stream in PMX: channel 1 vertex source falls back to CLR0 (baked channel 1 used CLR1 if present)')
         L.append('    float2 tc[8] = { float2(0,0), float2(0,0), float2(0,0), float2(0,0), float2(0,0), float2(0,0), float2(0,0), float2(0,0) };')
@@ -888,6 +897,8 @@ class MatGen:
         L.append('    float4 K0 = %sK0, K1 = %sK1, K2 = %sK2, K3 = %sK3;' % (P, P, P, P))
         for k, mname in self.kalpha_morphs:
             L.append('    K%d.a = lerp(K%d.a, 0.0, %sMorphK%dA);   // PMX material morph "%s" -> K%d alpha = 0' % (k, k, P, k, mname, k))
+        if hidew:
+            L.append('    SMS_HideClip(In.ScrPos, %s);   // hide morph: dithered fade-out' % hidew)
         L.append('    float4 r0 = %sTEVREG0, r1 = %sTEVREG1, r2 = %sTEVREG2, prev = %sTEVREG3;' % (P, P, P, P))
         L.append('    float4 tex, ras, kon;')
         L += tev
@@ -937,6 +948,8 @@ class MatGen:
         L.append('    SMS_ZOUT Out;')
         L += bbcall
         L.append('    Out.Pos = mul(In.Pos, SMS_LightWVP); Out.Sh = Out.Pos;')
+        if hidew:
+            L.append('    if (%s >= 0.5) { Out.Pos = SMS_HIDDEN_POS; Out.Sh = Out.Pos; }   // hide morph: no self-shadow' % hidew)
         L.append('    return Out;')
         L.append('}')
         L.append('technique %sTec_zplot < string MMDPass = "zplot";' % P)
@@ -1152,6 +1165,20 @@ float3 SMS_Fog(float3 c, float3 wpos, float3 fogColor)
     return lerp(c, fogColor, saturate((dist - SMS_FogStart) / (SMS_FogEnd - SMS_FogStart)));
 }
 
+// ---- hide morphs (bmd2mmd --hide-morph): a PMX material morph whose weight the effect reads via CONTROLOBJECT.
+// 0 = shown, 1 = gone (vertices moved outside the clip volume, no self-shadow); in between, a screen-door fade
+// so opaque materials fade too.
+#define SMS_HIDDEN_POS float4(0, 0, -2, 1)
+void SMS_HideClip(float4 scr, float w)
+{
+    if (w <= 0.0) return;
+    float2 px = floor((scr.xy / scr.w * float2(0.5, -0.5) + 0.5) * ViewportSize);
+    float2 q = fmod(px, 4.0);
+    // 4x4 ordered-dither threshold: one of 16 levels per pixel of each 4x4 block
+    float t = (fmod(q.x, 2.0) * 2.0 + fmod(q.y, 2.0)) * 4.0 + (floor(q.x / 2.0) * 2.0 + floor(q.y / 2.0));
+    clip((t + 0.5) / 16.0 - w);
+}
+
 float4 SMS_Output(float4 c)
 {
     c = saturate(c);
@@ -1252,10 +1279,33 @@ def parse_bb_overrides(items):
     return out
 
 
+# Hide morphs added by default, by model name: (morph name, joints whose geometry it hides, with their child joints).
+# map.bmd: 01house is the boathouse interior (its child joint "maniya"), cafe is the cafe interior (under 02house).
+DEFAULT_HIDE_MORPHS = {
+    'map': [('Hide_Interiors', ['01house', 'cafe'])],
+}
+
+
+def parse_hide_morphs(items):
+    """['NAME=JOINT,JOINT', ...] -> [(name, [joints])]"""
+    out = []
+    for it in items:
+        if '=' not in it:
+            raise SystemExit('--hide-morph expects NAME=JOINT[,JOINT...], got %r' % it)
+        n, j = it.split('=', 1)
+        joints = [x.strip() for x in j.split(',') if x.strip()]
+        if not n.strip() or not joints:
+            raise SystemExit('--hide-morph expects NAME=JOINT[,JOINT...], got %r' % it)
+        out.append((n.strip(), joints))
+    return out
+
+
 def convert(path, outdir, scale, name, bmt=None, btks=(), tex_format='dds', kalpha_morphs=(), scale_morphs=(),
             billboard=None, normalize_normals=False, smooth_angle=60.0, mmd_unlit='auto', sky=None,
-            btk_mode='shader', btk_loops=1, btk_tol=1e-4, btk_adduv=True):
-    """btk_mode 'shader' bakes .btk into the effects; 'uvmorph' turns it into PMX UV morphs plus <name>_btk.vmd"""
+            btk_mode='shader', btk_loops=1, btk_tol=1e-4, btk_adduv=True, hide_morphs=None):
+    """btk_mode 'shader' bakes .btk into the effects; 'uvmorph' turns it into PMX UV morphs plus <name>_btk.vmd.
+    hide_morphs: [(morph name, [joint names])] material morphs that hide every PMX material on those joints and their
+    children. None = DEFAULT_HIDE_MORPHS for this model name (map: Hide_Interiors), [] = none."""
     bmd = j3d.BMD(path)
     if bmt:
         j3d.apply_bmt(bmd, bmt)
@@ -1496,6 +1546,26 @@ def convert(path, outdir, scale, name, bmt=None, btks=(), tex_format='dds', kalp
         else:
             print('  no material uses K%d alpha; morph skipped' % k)
     kalpha_morphs = [(k, 'K%d_Alpha_0' % k) for k in kalpha_morphs]
+    # ---- hide morphs: PMX material morph (diffuse alpha x0 for plain MMD) + CONTROLOBJECT hook in each target's effect
+    if hide_morphs is None:
+        key = name.lower().split('-')[-1]          # an upload hash prefix "<hash>-map" still finds the map defaults
+        hide_morphs = DEFAULT_HIDE_MORPHS.get(key, [])
+    hide_of = {}                                    # PMX material index -> [morph names]
+    for hname, hjoints in hide_morphs:
+        missing = [jn for jn in hjoints if jn not in jnames]
+        if missing:
+            print('  WARNING: hide morph %s: joint(s) %s not in model (joints: %s)' % (hname, ', '.join(missing), ', '.join(jnames)))
+        roots = {jnames.index(jn) for jn in hjoints if jn in jnames}
+        targets = [pi for pi, (mi, ji, gm) in enumerate(sub_order) if roots & set(ancestors(ji))]
+        if not targets:
+            print('  hide morph %s: no geometry on %s; morph skipped' % (hname, ', '.join(hjoints)))
+            continue
+        morphs.append(dict(name=hname, name_en=hname, panel=4, materials=targets,
+                           diffuse_mul=(1, 1, 1, 0), edge_mul=(1, 1, 1, 0)))
+        for pi in targets:
+            hide_of.setdefault(pi, []).append(hname)
+        print('  hide morph %s (%s) -> %d PMX materials: %s' % (
+            hname, ', '.join(hjoints), len(targets), ', '.join(pmx_mats[pi]['name'] for pi in targets)))
     if scale_morphs:
         wanted = [j for j, jt in enumerate(bmd.joints) if scale_morphs == ['all'] or jt['name'] in scale_morphs]
         for j in wanted:
@@ -1562,7 +1632,7 @@ def convert(path, outdir, scale, name, bmt=None, btks=(), tex_format='dds', kalp
         bb = dict(chain=[(mc, jnames[a_], rest_axes(a_)) for mc, a_ in bb_chain(ji, gm)],
                   bone=jnames[ji], game=BB_MODES[gm], file='fx/' + bb_file)
         g = MatGen(bmd, mi, pi, tex_files, anims.get(m['name']), kalpha_morphs, prefix=sub_prefix(mi, ji, gm), bb=bb,
-                   uvmorph=uvm_ks.get(m['name'], ()))
+                   uvmorph=uvm_ks.get(m['name'], ()), hide_morphs=hide_of.get(pi, ()))
         code, used = g.fxsub('../tex/')
         base = sub_base(mi, ji, gm)
         open(os.path.join(outdir, 'fx', 'sub', base + '.fxsub'), 'w', encoding='utf-8').write(code)
@@ -1591,6 +1661,11 @@ if __name__ == '__main__':
     ap.add_argument('--tex', choices=['dds', 'png'], default='dds', help='texture output format (default dds with mipmaps)')
     ap.add_argument('--kalpha-morph', type=int, action='append', default=[], metavar='N',
                     help='add a PMX material morph "KN_Alpha_0" that fades TEV konst colour N alpha to 0 (via MME CONTROLOBJECT)')
+    ap.add_argument('--hide-morph', action='append', default=None, metavar='NAME=JOINT[,JOINT...]',
+                    help='add a PMX material morph NAME that hides every material on these joints and their child joints '
+                         '(weight 1 = gone; the effects read it via CONTROLOBJECT). Repeatable. Default for map: '
+                         'Hide_Interiors=01house,cafe (boathouse and cafe interiors); --no-hide-morphs turns defaults off')
+    ap.add_argument('--no-hide-morphs', action='store_true', help='no hide morphs, not even the model\'s defaults')
     ap.add_argument('--scale-morphs', nargs='+', default=[], metavar='JOINT',
                     help='add per-axis vertex morphs JOINT_sx/_sy/_sz (or "all") so bck2vmd can drive joint scale')
     ap.add_argument('--btk', action='append', default=[], help='.btk texture animation(s) to bake into the shaders')
@@ -1620,4 +1695,5 @@ if __name__ == '__main__':
     a = ap.parse_args()
     convert(a.bmd, a.outdir, a.scale, a.name or os.path.splitext(os.path.basename(a.bmd))[0], a.bmt, a.btk, a.tex,
             a.kalpha_morph, a.scale_morphs, parse_bb_overrides(a.billboard), a.normalize_normals, a.smooth_angle,
-            a.mmd_unlit, a.sky, a.btk_mode, a.btk_loops, a.btk_tol, not a.btk_adduv_shader)
+            a.mmd_unlit, a.sky, a.btk_mode, a.btk_loops, a.btk_tol, not a.btk_adduv_shader,
+            [] if a.no_hide_morphs else (parse_hide_morphs(a.hide_morph) if a.hide_morph else None))

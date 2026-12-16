@@ -10,9 +10,15 @@ Weight 1.0 is the game value, 0 is the neutral pose and values in between blend.
 frame 0, so loading it puts every object where the game does.  Bone and morph names are unique within their
 first 15 Shift-JIS bytes (what MMD and VMD address); the CSV maps each name to its object.
 
+Layout: bones are grouped into display frames of FRAME_OBJECTS (50) and the morphs spread over the four facial panels in
+blocks of PANEL_OBJECTS (100) objects, so no UI list in MikuMikuDance grows with the scene (one 398-bone frame and 556 morphs
+in one panel made the merged file crash MMD on load). Numbers are global, so chunk files and a merged file agree.
+
 Not placements and skipped: manager nodes whose payload is text, not a transform (tiny scale).
+Left out by default (as in scene2pmx): coins, lights, Shine Sprites and the Ambient Group; --exclude none keeps them.
 
 usage: scene2morph.py scene.bin outdir [--scale 0.125] [--name scene] [--marker 0.5] [--models DIR] [--frame 0] [--chunk 50] [--merge]
+                      [--exclude coins,lights,shines,ambient|none]
        scene2morph.py --merge-only DIR [--name scene]
 
 Merging: --merge also joins the chunk files just written into one <name>_morph.pmx/.vmd (+ <name>_morph_merged_map.csv),
@@ -27,6 +33,22 @@ from bck2vmd import mat_to_quat, sjis
 
 S = np.diag([1.0, 1.0, -1.0])
 FACES = [(sx, sy, sz) for sx in (0, 1) for sy in (2, 3) for sz in (4, 5)]   # one triangle per octant
+
+
+FRAME_OBJECTS = 50      # bones per display frame: one 398-bone frame is not something MMD's bone list copes with
+PANEL_OBJECTS = 100     # objects per facial-panel group; the 556 morphs used to sit in ONE panel list (see panel_of)
+
+
+def panel_of(i):
+    """Facial panel (1 eyebrow, 2 eye, 3 lip, 4 other) of object i (1-based). Consecutive blocks of PANEL_OBJECTS objects share
+    a panel, so one object's T/R/S morphs stay together and no panel list holds more than ~150 morphs."""
+    return 1 + ((i - 1) // PANEL_OBJECTS) % 4
+
+
+def frame_name(i):
+    """Display frame of object i: blocks of FRAME_OBJECTS by global number, so chunk files and a merged file agree"""
+    g = (i - 1) // FRAME_OBJECTS
+    return 'Objects %03d-%03d' % (g * FRAME_OBJECTS + 1, (g + 1) * FRAME_OBJECTS)
 
 
 def is_placement(r):
@@ -57,11 +79,14 @@ def build(rows, scale, size, start=1):
     base = marker(size)
     bones = [dict(name='センター', name_en='center', pos=np.zeros(3), parent=-1)]
     pos, bone, faces, morphs, info = [], [], [], [], []
+    frames = {}
     for k, r in enumerate(rows):
         i = start + k
         bi = len(bones)
         # MMD addresses bones and morphs by their first 15 Shift-JIS bytes, so every name is short and unique
         bones.append(dict(name=short('B', i, r['desc']), name_en='B%03d %s' % (i, r['type']), pos=np.zeros(3), parent=0))
+        frames.setdefault(frame_name(i), []).append(bi)
+        pan = panel_of(i)
         v0 = len(pos); pos += list(base); bone += [bi] * 6
         for f in FACES:
             faces += [v0 + j for j in f]
@@ -72,23 +97,23 @@ def build(rows, scale, size, start=1):
         active = [bool(np.any(np.abs(t) > 1e-9)), bool(abs(q[3]) < 1 - 1e-9), bool(np.any(np.abs(s - 1) > 1e-9))]
         en = '%s %03d %s'
         if active[0]:
-            morphs.append(dict(name=names[0], name_en=en % ('Translation', i, r['type']), type=2,
+            morphs.append(dict(name=names[0], name_en=en % ('Translation', i, r['type']), type=2, panel=pan,
                                offsets=[(bi, tuple(t), (0, 0, 0, 1))]))
         if active[1]:
-            morphs.append(dict(name=names[1], name_en=en % ('Rotation', i, r['type']), type=2,
+            morphs.append(dict(name=names[1], name_en=en % ('Rotation', i, r['type']), type=2, panel=pan,
                                offsets=[(bi, (0, 0, 0), tuple(q))]))
         if active[2]:
-            morphs.append(dict(name=names[2], name_en=en % ('Scale', i, r['type']), type=1,
+            morphs.append(dict(name=names[2], name_en=en % ('Scale', i, r['type']), type=1, panel=pan,
                                offsets=[(v0 + j, tuple((s - 1) * base[j])) for j in range(6)]))
         info.append(dict(index=i, bone=r['bone'], type=r['type'], desc=r['desc'], names=names, active=active,
                          bone_name=bones[-1]['name']))
     pos = np.array(pos); n = len(pos)
     nrm = pos / np.linalg.norm(pos, axis=1)[:, None]
-    V = dict(pos=pos, nrm=nrm, uv=np.zeros((n, 2)), add=[np.ones((n, 4)) for _ in range(4)], bone=np.array(bone))   # package-wide 4 AddUV layout
+    V = dict(pos=pos, nrm=nrm, uv=np.zeros((n, 2)), add=[], bone=np.array(bone))   # no additional UVs: the markers use none (see audit)
     mat = dict(name='marker', name_en='marker', diffuse=(0.95, 0.55, 0.1, 1), ambient=(0.5, 0.3, 0.05), flags=0x01,
                tex=-1, memo='arrow marker per object: carries the Scale morph', nidx=len(faces))
-    return dict(name='', comment='', verts=V, n_adduv=4, faces=np.array(faces), materials=[mat], bones=bones,
-                textures=[], morphs=morphs, frames=[('Objects', 'Objects', list(range(1, len(bones))))]), info
+    return dict(name='', comment='', verts=V, n_adduv=0, faces=np.array(faces), materials=[mat], bones=bones,
+                textures=[], morphs=morphs, frames=[(n, n, items) for n, items in frames.items()]), info
 
 
 # ---------------------------------------------------------------- read-back check
@@ -204,12 +229,32 @@ def check(pmx, vmd, rows, scale):
     return worst
 
 
+def audit(path):
+    """(additional UV count, vertices, bones, morphs) read from a written PMX's header and tables"""
+    d = open(path, 'rb').read()
+    nadd = d[10]
+    P = _read_part(path)
+    return nadd, len(P['verts']), len(P['bones']), len(P['morphs'])
+
+
+def linked_only(rows):
+    """placements that have a converted model (rows from scene2pmx.convert / scene_objects.json): the ones that matter for
+    placing the converted stage in MMD. Lights, NPCs, enemies, cameras and managers without a model are dropped."""
+    return [r for r in rows if r.get('converted_model')]
+
+
 DEFAULT_CHUNK = 50      # objects per PMX/VMD pair; one 398-object file (556 morphs) hangs MikuMikuDance on load
 
 
-def convert(path, outdir, scale=0.125, name='scene', marker_size=0.5, models_dir=None, frame=0, chunk=DEFAULT_CHUNK):
-    """chunk = objects per PMX (0 = all in one). Returns the worst read-back error."""
-    rows, _ = scene2pmx.convert(path, outdir, scale, name, models_dir)        # also writes the bone rig + CSV/JSON
+def convert(path, outdir, scale=0.125, name='scene', marker_size=0.5, models_dir=None, frame=0, chunk=DEFAULT_CHUNK,
+            only_linked=False, exclude=scene2pmx.DEFAULT_EXCLUDE):
+    """chunk = objects per PMX (0 = all in one). exclude = scene2pmx.EXCLUDE_TYPES categories to leave out (default
+    coins, lights, Shine Sprites, Ambient Group; () keeps all). Returns the worst read-back error."""
+    rows, _ = scene2pmx.convert(path, outdir, scale, name, models_dir, exclude)   # also writes the bone rig + CSV/JSON
+    if only_linked:
+        rows = linked_only(rows); name += '_linked'
+        if not rows:
+            raise SystemExit('no object is linked to a converted model: pass --models with the converted package folder')
     return emit(rows, os.path.basename(path), outdir, scale, name, marker_size, frame, chunk)
 
 
@@ -445,6 +490,7 @@ def merge(indir, name='scene', outdir=None, parts=None):
     R = _read_part(pmx_path)
     assert (len(R['verts']), len(R['bones']), len(R['morphs'])) == (nv, len(bones), len(morphs))
     assert sum(m[5] for m in R['mats']) == len(faces)
+    print('  audit: %d additional UV, %d vertices, %d bones, %d morphs' % audit(pmx_path))
     print('merged %d chunk files -> %s: %d objects, %d bones, %d morphs (%d keyed), %d vertices, %d triangles' % (
         len(parts), os.path.basename(pmx_path), total, len(bones), len(morphs), nvmd, nv, len(faces) // 3))
     return pmx_path
@@ -460,6 +506,11 @@ if __name__ == '__main__':
     ap.add_argument('--frame', type=int, default=0, help='VMD frame the placement keys go on')
     ap.add_argument('--chunk', type=int, default=DEFAULT_CHUNK,
                     help='objects per PMX/VMD pair (default %d; 0 = one big file, which MMD may hang on)' % DEFAULT_CHUNK)
+    ap.add_argument('--linked-only', action='store_true',
+                    help='only the objects that have a converted model (needs --models); written as <name>_linked_morph*.pmx')
+    ap.add_argument('--exclude', default=','.join(scene2pmx.DEFAULT_EXCLUDE), metavar='CATS',
+                    help='object categories to leave out: comma list of %s, or none / all (default: %s)' % (
+                        ', '.join(scene2pmx.EXCLUDE_TYPES), ','.join(scene2pmx.DEFAULT_EXCLUDE)))
     ap.add_argument('--merge', action='store_true',
                     help='after converting, also join the chunk files into one <name>_morph.pmx/.vmd (needs --chunk > 0)')
     ap.add_argument('--merge-only', metavar='DIR', help='do not convert: join the <name>_morph_NN.pmx/.vmd chunk files in DIR')
@@ -470,7 +521,8 @@ if __name__ == '__main__':
         ap.error('scene and outdir are required (or use --merge-only DIR)')
     if a.merge and not a.chunk:
         ap.error('--merge joins chunk files; with --chunk 0 the output is already one file')
-    err = convert(a.scene, a.outdir, a.scale, a.name, a.marker, a.models, a.frame, a.chunk)
+    err = convert(a.scene, a.outdir, a.scale, a.name, a.marker, a.models, a.frame, a.chunk, a.linked_only,
+                  scene2pmx.parse_exclude(a.exclude))
     if a.merge:
-        merge(a.outdir, a.name)
+        merge(a.outdir, a.name + ('_linked' if a.linked_only else ''))
     sys.exit(1 if err >= 1e-4 else 0)

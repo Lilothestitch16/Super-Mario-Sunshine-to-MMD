@@ -18,7 +18,7 @@ def read_pmx(path):
         if wt == 0: i(bs)
         else: i(bs); i(bs); o += 4
         o += 4
-        P.append(v[:3]); N.append(v[3:6]); UV.append(v[6:8]); C.append(add[1])
+        P.append(v[:3]); N.append(v[3:6]); UV.append(v[6:8]); C.append(add[1] if len(add) > 1 else (1, 1, 1, 1))
     ni, = struct.unpack_from('<i', d, o); o += 4
     F = np.frombuffer(d, {1:'<u1',2:'<u2',4:'<i4'}[vs], ni, o).reshape(-1,3); o += ni*vs
     nt, = struct.unpack_from('<i', d, o); o += 4; texs = [s() for _ in range(nt)]

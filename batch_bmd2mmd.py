@@ -147,6 +147,10 @@ def main():
     ap.add_argument('--smooth-angle', type=float, default=60.0, help='only for geometry without BMD normals')
     ap.add_argument('--scene', metavar='SCENE.BIN', help='scene.bin to convert (default: found in the input folder or up to 4 folders above it)')
     ap.add_argument('--no-scene', action='store_true', help='skip scene.bin')
+    ap.add_argument('--scene-merge', action='store_true',
+                    help='also join the scene morph chunk files into one scene_morph.pmx/.vmd (all objects in one file)')
+    ap.add_argument('--no-scene-linked', action='store_true',
+                    help='skip scene_linked_morph.pmx/.vmd (only the ~100 objects that have a converted model, one small file)')
     ap.add_argument('--btk-shader', action='store_true', help='bake .btk into the shaders instead of UV morphs + VMD')
     ap.add_argument('--btk-loops', type=int, default=1, help='times the .btk animation repeats in its VMD')
     ap.add_argument('-v', '--verbose', action='store_true', help='show the full converter output')
@@ -202,8 +206,21 @@ def main():
             buf = io.StringIO()
             try:
                 with contextlib.redirect_stdout(buf):
-                    err = scene2morph.convert(path, os.path.join(a.outdir, rel, 'scene'), a.scale,
-                                              models_dir=a.outdir)
+                    sdir = os.path.join(a.outdir, rel, 'scene')
+                    err = scene2morph.convert(path, sdir, a.scale, models_dir=a.outdir)
+                    if a.scene_merge:
+                        scene2morph.merge(sdir, 'scene')
+                    if not a.no_scene_linked:
+                        err = max(err, scene2morph.convert(path, sdir, a.scale, models_dir=a.outdir, chunk=0, only_linked=True))
+                    # what MMD is given: every scene PMX must be free of additional UVs (the markers use none)
+                    audits = []
+                    for f in sorted(os.listdir(sdir)):
+                        if f.endswith('.pmx') and f != 'scene.pmx':
+                            nadd, nv, nb, nm = scene2morph.audit(os.path.join(sdir, f))
+                            audits.append('%s: %d bones, %d morphs, %d additional UV' % (f, nb, nm, nadd))
+                            if nadd:
+                                mismatched.append(label)
+                    buf.write('\n'.join(audits) + '\n')
                 status = 'ok  %s' % next(l for l in buf.getvalue().splitlines() if 'PMX file' in l)
                 if err >= 1e-4:
                     mismatched.append(label); status = 'MISMATCH  ' + status

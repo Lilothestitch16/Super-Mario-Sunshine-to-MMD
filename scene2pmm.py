@@ -187,7 +187,7 @@ def write_pmm(path, instances, camera, light):
 
 
 def build(scene_path, pkg, out_pmm, root=None, scale=0.125, stage=True, with_rig=False, max_models=255):
-    rows, _ = scene2pmx.convert(scene_path, '/tmp/_scene2pmm_rig', scale, 'scene', pkg)
+    rows, _ = scene2pmx.convert(scene_path, '/tmp/_scene2pmm_rig', scale, 'scene', pkg, exclude=())   # the project keeps every model
     out_dir = os.path.dirname(os.path.abspath(out_pmm))
 
     def model_path(rel):
