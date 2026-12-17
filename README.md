@@ -3,6 +3,7 @@
 ## Contents
 ```
 map/  map.pmx                     65,225 verts · 53,696 tris · 58 materials · 10 bones
+      material morph Hide_Interiors: hides the boathouse (01house) and cafe interiors (see "Hide morphs")
       map_materials_disasm.txt    readable GX/TEV disassembly of every material
       tex/*.dds                   textures as DDS with full mip chains (see "Textures" below)
       fx/map_all.fx               ONE effect for the whole model (MME Subset routing)
@@ -157,22 +158,31 @@ Both bodies have a 7-stage TEV program. Stage 0 compares the `H_shinemonument_po
 - The effect reads that morph's weight with MME `CONTROLOBJECT` (`item = "K0_Alpha_0"`) and sets `K0.a = lerp(K0.a, 0, weight)`. At 1.0 the mask threshold is 0, so every texel with any mask alpha passes. Values in between fade the threshold, and the morph can be keyframed.
 - Converter option: `--kalpha-morph N` adds a `KN_Alpha_0` morph for any model. Only materials whose TEV really consumes KN's alpha get it.
 
+## Hide morphs (map: `Hide_Interiors`)
+map.pmx has a **material morph `Hide_Interiors`** (facial panel "Other") that makes the boathouse and cafe interiors disappear:
+- **What it hides:** every material on the joint `01house` (the boathouse interior, its child joint `maniya`: `_51_objA(2)`, `_51_objB(2)`, `_51_objC(2)`, `_m52_white_wall(2)`, `_mani_notex(2)`, `_mani_objD`, `_mani_yane`, and the Shine Sprite inside, `_m_shine_body_env` / `_m_shine_eyes_env`) and on the joint `cafe` (`_51_objA`, `_51_objB`, `_51_objC`, `_cafeten_1`, `_cafeyuka_1`, `_m52_white_wall`, `_mani_notex`): 16 of the 58 materials.
+- **Weight:** 0 = shown, 1 = gone. It can be keyframed.
+- **Plain MMD (no MME):** the morph multiplies those materials' diffuse and edge alpha by 0, so MMD hides them itself.
+- **With the package effects:** the effects ignore PMX material colours, so each target material's effect reads the morph weight with `CONTROLOBJECT` (like the K0 morph). At 1.0 the vertices are moved outside the clip volume (nothing drawn, no self-shadow). Between 0 and 1 a 4×4 screen-door dither fades them out, which works for opaque materials too. Self-shadow casting stops from 0.5 up.
+- **Tools:** `bmd2mmd.py` adds it by default when the model is called `map` (`DEFAULT_HIDE_MORPHS`), so `build_all.sh` and `batch_bmd2mmd.py` rebuild it. `--hide-morph NAME=JOINT[,JOINT...]` (repeatable) adds a hide morph for any joints of any model (child joints included) and replaces the defaults; `--no-hide-morphs` turns them off.
+
 ## Scene placements (`tools/scene2pmx.py`)
 scene.bin is the stage's JDrama object tree: nested groups of actors, each with a type, a Japanese description, position, rotation (degrees), scale, and character/model names. The reader detects group nodes from the file structure, so every group class is handled.
-- **scene/scene.pmx** is a bone-only rig: 403 objects become 423 bones, counting the group bones.
+- **Left out by default: coins, water-hit coins, lights, Shine Sprites and the Ambient Group.** 159 of scene.bin's 403 objects (106 `Coin` incl. the invisible ones, 7 `CoinBlue`, 19 `WaterHitHideObj` 水ヒットコイン water-hit coins, 15 `Light`, 12 `Shine`) are not written to scene.pmx, its CSV/JSON or the scene2morph files; a group left empty by this (the Light Group) is dropped too. The `Ambient Group` (`AmbAry`, with its 6 `AmbColor` ambient colours, which have no position) is dropped as a whole, so it no longer appears as an empty bone. `--exclude` picks the categories (`coins`, `watercoins`, `lights`, `shines`, `ambient`, comma-separated, or `none` / `all`); `--exclude none` gives the full rig as before. `scene2pmm.py` is not affected: the PMM still places the coin and Shine models.
+- **scene/scene.pmx** is a bone-only rig: 244 objects become 262 bones, counting the group bones.
   - **Position:** each object is a bone at its position, converted the same way as the models (Z mirrored, scale 0.125), so it lines up with map.pmx.
   - **Rotation:** stored as the bone's **local axes**, and the bone tail points along the object's up axis.
   - **Hierarchy:** groups become parent bones, so moving a group bone moves everything in it.
   - **Bone names:** each bone uses the game's description, e.g. `palm 3`, `マンホール`, `マリオ`. The English name field holds the object type.
   - **Display frames:** one per game group (objects, NPCs, enemies, items, managers ...).
-  - **Also included:** Mario's 16 spawn/return points and the 15 lights.
+  - **Also included:** Mario's spawn/return points. (The 15 lights are left out by default; `--exclude none` brings them back.)
   - **Geometry:** one invisible triangle, so MMD loads the rig.
 - **scene/scene_objects.csv / .json** list every object: bone, type, description, character, model name, group path, game position, rotation and scale, the converted MMD position, and **`converted_model`**, the path of the matching PMX in this package. 97 placements are linked: palms, manholes, crates, weathercocks, flags, cannon, monument, bell, fence, coins, blue coins, Shine Sprites, sun billboards and the Shine chip.
 - Placing a prop: load its PMX and copy the bone's position, or the `mmd_x/y/z` and `rot_*` columns from the CSV. The scale column gives non-uniform object scales (flags use 1×8×2 and similar), which PMX bones can't hold.
 - Checked against map.pmx: Mario, the cannon and all NPCs sit exactly on the ground surface beneath them.
 
 ```
-python tools/scene2pmx.py scene.bin outdir [--scale 0.125] [--name scene] [--models <folder of converted models>]
+python tools/scene2pmx.py scene.bin outdir [--scale 0.125] [--name scene] [--models <folder of converted models>] [--exclude coins,lights,shines,ambient,watercoins|none]
 ```
 
 ## Texture animation as UV morphs + VMD (`--btk-mode uvmorph`)
@@ -184,23 +194,41 @@ By default a `.btk` is baked into the effects (see above). With `--btk-mode uvmo
 - Every conversion reads the written PMX and VMD back, applies the weights the way MMD does (linear between keys) and compares with J3D's texture matrix at sampled frames; the result is printed (`read-back max UV error`). sky: 9 morphs, 1288 keys, 1.4e-05.
 
 ## Scene morphs and VMD (`tools/scene2morph.py`)
-The same scene.bin placements as morphs instead of bones. **scene/scene_morph_01.pmx … scene_morph_08.pmx** (the scene, 50 objects per file; see below) each have one bone at the origin per placed object, a small arrow marker on it (the long tip is the object's +Y), and up to three morphs per object (only the ones that change something; empty or identity morphs are never written):
+The same scene.bin placements as morphs instead of bones. **scene/scene_morph_01.pmx … scene_morph_05.pmx** (the scene, 50 objects per file; see below) each have one bone at the origin per placed object, a small arrow marker on it (the long tip is the object's +Y), and up to three morphs per object (only the ones that change something; empty or identity morphs are never written):
 - **`T###_<description>`** (Translation): a bone morph that moves the bone to the object's position.
 - **`R###_<description>`** (Rotation): a bone morph that rotates it by the object's rotation.
 - **`S###_<description>`** (Scale): a vertex morph on the marker that stretches it by the object's scale. PMX bone morphs can't scale, so the marker carries it.
 
 Weight 1.0 is the game value, 0 is neutral, and values in between blend. Same conversion as the rig (Z mirrored, x0.125, rotation S*R*S). Each **scene/scene_morph_NN.vmd** keys every morph that differs from neutral to 1.0 at frame 0, so loading a pair puts its objects where the game does. Load every PMX with its own VMD. **scene_morph_map.csv** maps each morph name to its object (MMD and VMD address names by their first 15 Shift-JIS bytes, so bones and morphs are named an index plus a truncated description, unique within those bytes).
-- 398 objects -> 556 morphs, all keyed. The 5 conductor manager nodes (`FruitsBoatManager`, `MonteMAManager`, `MonteMDManager`, `MonteWManager`, `EffectColumWaterManager`) have no transform; their payload is text. `scene2pmx.py` lets them through as ~0-scale objects, so `scene2morph.py` skips them.
+- 239 objects -> 368 morphs, all keyed (coins, water-hit coins, lights and Shine Sprites left out, as in scene2pmx; `--exclude none` gives 398 objects -> 556 morphs). The 5 conductor manager nodes (`FruitsBoatManager`, `MonteMAManager`, `MonteMDManager`, `MonteWManager`, `EffectColumWaterManager`) have no transform; their payload is text. `scene2pmx.py` lets them through as ~0-scale objects, so `scene2morph.py` skips them.
 - Every run reads the PMX and VMD back, applies the morph weights the way MMD does and compares each marker vertex with the game transform (local vertex, scale, rotate, translate, then convert): max error 3.9e-07 (float32).
-- **Chunked by default.** One file with all 398 objects (399 bones, 556 morphs) makes MikuMikuDance hang on load, so the scene is written as PMX/VMD pairs of 50 objects (`--chunk 50`, the default: 8 pairs, `scene_morph_01` to `scene_morph_08`). `--chunk N` changes the size and `--chunk 0` writes one big file. `scene_morph_map.csv` lists which file each object is in. Load all the PMX files in one MMD project, each with its own VMD.
-- **Merging.** `--merge` also joins the chunk files just written into one `scene_morph.pmx` + `scene_morph.vmd` (plus `scene_morph_merged_map.csv`, the map with the model column pointing at the merged file). `--merge-only DIR` does the same for chunk files already in `DIR` (it only needs the `scene_morph_NN.pmx`/`.vmd` files, not `scene.bin`; add `--name` if the files aren't called `scene_...`). Bones, vertices, morphs and display-frame entries are renumbered, and the result is byte-for-byte what `--chunk 0` writes. The chunk files stay where they are. Only merge if you need one file: the merged scene is the one that hangs MMD.
-- `scene/scene_split/` holds the same 8 pieces as first split by hand from the single file: PMX only (no VMDs), with no additional UV channels (the scene markers use none), so they are smaller. Use the pairs in `scene/` unless you need the stripped files.
+- **Chunked by default.** One file with all 398 objects (399 bones, 556 morphs) makes MikuMikuDance hang on load, so the scene is written as PMX/VMD pairs of 50 objects (`--chunk 50`, the default: 5 pairs, `scene_morph_01` to `scene_morph_05`). `--chunk N` changes the size and `--chunk 0` writes one big file. `scene_morph_map.csv` lists which file each object is in. Load all the PMX files in one MMD project, each with its own VMD.
+- **No additional UVs, and why the merged file crashed MMD.** A merged `scene_morph.pmx` hung MikuMikuDance on load ("Not Responding", no model listed). The merge itself is exact (byte-for-byte what `--chunk 0` writes; indices and values are valid); see "MMD morph limit" below for the likely cause. The one structural difference between the files that are known to load, the hand-split `scene_split/` pieces, and everything the tool wrote was the **4 additional UV channels** that every PMX in this package carries for the shaders. The scene markers and the placement rig never use them, so `scene_morph*.pmx` and `scene.pmx` are now written with **0 additional UVs** (`scene2morph.audit()` and `batch_bmd2mmd.py` check this after every conversion), and `scene2pmx.strip_additional_uv(path)` removes them from an existing PMX. The only other change that is in the files is the display layout: bones in display frames of 50, and morphs spread over the four facial panels in blocks of 100 objects. If the full merged file still fails, `scene_linked_morph.pmx` (below) shows whether size matters.
+- **`--linked-only` / `scene_linked_morph.pmx`.** 74 of the 239 objects have a converted model (palms, crates, cannon, flags ...; 100 with `--exclude none`, which adds the coins and Shine Sprites). The rest (NPCs, enemies, cameras, managers) place nothing in MMD. `--linked-only` writes just those 74 as one small file (75 bones, 117 morphs, 444 vertices) with its VMD; `batch_bmd2mmd.py` writes it by default (`--no-scene-linked` skips it) and joins the chunks into `scene_morph.pmx` with `--scene-merge`.
+- **Merging.** `--merge` also joins the chunk files just written into one `scene_morph.pmx` + `scene_morph.vmd` (plus `scene_morph_merged_map.csv`, the map with the model column pointing at the merged file). `--merge-only DIR` does the same for chunk files already in `DIR` (it only needs the `scene_morph_NN.pmx`/`.vmd` files, not `scene.bin`; add `--name` if the files aren't called `scene_...`). Bones, vertices, morphs and display-frame entries are renumbered, and the result is byte-for-byte what `--chunk 0` writes. The chunk files stay where they are. Only merge if you need one file; the chunk pairs are the safe route if the merged file misbehaves on your machine.
+- **MMD morph limit and the compact merged file.** MikuMikuDance keeps PMD's limits, and the facial ("表情") display frame can list at most **255 morphs** (its count is one byte in PMD). This is the most likely reason the merged file crashed MMD: every file that loaded listed at most 117 morphs there, while the merged files that crashed listed 556 and 368. So a merged (or `--chunk 0`) file that would have more than 255 morphs is now written in **compact form**:
+  - each object's Translation and Rotation become **one `P###_<description>` placement bone morph** (both on the same bone, so weight 1 gives exactly the same placement; in between, translation still blends linearly and rotation by slerp);
+  - the object's **scale is built into its marker** (the marker shows the scale at rest) instead of an `S###` morph;
+  - `scene_morph.pmx` then has **236 morphs** for 239 objects, `scene_morph.vmd` keys all 236, and `scene_morph_merged_map.csv` has `placement_morph` / `scale_in_marker` columns instead of the T/R/S ones;
+  - every merge checks the result against the chunk files with their own VMDs (max error 0 here).
+  `--compact` forces this form, `--no-compact` keeps T/R/S morphs (the file will not load in MMD above 255). The chunk files and `scene_linked_morph` are under the limit and keep separate T/R/S morphs. This hasn't been tried in MikuMikuDance itself; if the merged file still fails, the chunk pairs remain the safe route.
+- `scene/scene_split/` (the older hand-split pieces) has been removed: it still held the coins, lights and Shine Sprites. Use the pairs in `scene/`.
 
 ```
-python tools/scene2morph.py scene.bin outdir [--scale 0.125] [--name scene] [--marker 0.5] [--chunk 50] [--merge] [--models <converted models>]
+python tools/scene2morph.py scene.bin outdir [--scale 0.125] [--name scene] [--marker 0.5] [--chunk 50] [--merge] [--compact|--no-compact] [--models <converted models>] [--exclude coins,lights,shines,ambient,watercoins|none]
 python tools/scene2morph.py --merge-only DIR [--name scene]
 ```
 It also writes the bone rig (`scene.pmx`, CSV, JSON), so pass `--models` to keep the model links. `build_all.sh` runs it, and `batch_bmd2mmd.py` converts a `scene.bin` found in its input folder (`--no-scene` skips it).
+
+## Batch animation converter (`tools/batch_anim2vmd.py`)
+Converts every `.bck` and `.btk` in a folder (recursively) to VMD. Each animation is matched to its `.bmd` by name (`democannon_dom.bck` → `democannon_dom.bmd`, then `democannon.bmd`; a `prefix-` is ignored; a model in the same folder wins; failing that, a same-folder model sharing the first name part, so `eggyoshi_true.bck` finds `eggyoshi_normal.bmd`).
+```
+python tools/batch_anim2vmd.py <input folder> <outdir> [--scale 0.125] [--model MODEL.bmd] [--map ANIM=MODEL ...]
+                                 [--bck-only | --btk-only] [--with-pmx] [--btk-loops N] [--btk-tol 1e-4] [-v]
+```
+- **.bck → `<outdir>/<sub folder>/<anim>.vmd`**, bone keys as `bck2vmd.py` writes them. The BCK's joint count must equal the model's, so an animation never gets applied to the wrong skeleton (`democannon_dom.bck` fails with a clear message until `democannon_dom.bmd` is present). Joints with scale tracks get `<joint>_sx/_sy/_sz` morph keys; `--with-pmx` also writes the matching PMX (built with `--scale-morphs all`) in `<outdir>/<sub folder>/<anim>/`.
+- **.btk → `<outdir>/<sub folder>/<anim>/<model>.pmx` + `<model>_btk.vmd`.** The VMD drives UV morphs whose offsets depend on the animation, so each BTK gets its own converted model (the same conversion as `bmd2mmd --btk-mode uvmorph`, with the model's `.bmt` applied). Load the PMX from that folder together with the VMD. Tracks that are not plain UV transforms stay in the shader and are listed; a BTK with no usable track writes no VMD and is reported as failed. The read-back UV error is checked as in `bmd2mmd`.
+- A failure does not stop the batch. `batch_anim_log.txt` in the output folder has the details, and the exit status is 1 if anything failed.
 
 ## MMD project (`delfino_plaza.pmm`, `tools/scene2pmm.py`)
 `delfino_plaza.pmm` is a MikuMikuDance project ("Polygon Movie maker 0002") that loads the stage, the sun billboard and every scene object with a converted model, **105 models** in total:
@@ -314,12 +342,13 @@ A same-named `.bmt` / `.btk` next to a model is applied automatically. A `scene.
 One model at a time:
 ```
 python tools/bmd2mmd.py some_model.bmd outdir --name name [--scale 0.125] [--bmt some_model.bmt] [--btk anim.btk ...] [--btk-mode shader|uvmorph] [--tex dds|png]
-       [--billboard JOINT=MODE ...] [--normalize-normals] [--smooth-angle DEG] [--mmd-unlit auto|all|none] [--sky|--no-sky]
+       [--billboard JOINT=MODE ...] [--hide-morph NAME=JOINT[,JOINT...] | --no-hide-morphs] [--normalize-normals] [--smooth-angle DEG] [--mmd-unlit auto|all|none] [--sky|--no-sky]
 python tools/bti2png.py *.bti -o outdir [--format dds|png]   (DDS by default)
 python tools/sun2pmx.py scene.bin package_dir [--texture sun.bti]
 python tools/scene2pmm.py scene.bin package_dir out.pmm [--root WINPATH]
 python tools/jpa2pmx.py effect.jpa -o outdir
 python tools/bck2vmd.py model.bmd anim.bck out.vmd
+python tools/batch_anim2vmd.py <folder with .bmd/.bck/.btk> <outdir> [--with-pmx]   (all .bck and .btk to VMD)
 python tools/bti2pmx.py flag.bti -o outdir [--mode flag|plane|board] [--width W] [--segments N] [--bones N] [--no-wave] [--blend ...]
 ```
 Requires Python 3, numpy and Pillow.

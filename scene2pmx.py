@@ -5,11 +5,11 @@ Every placed object in the JDrama scene tree becomes a bone at its position
 its rotation stored as the bone's local axes and its tail pointing along the
 object's local +Y.  Groups become parent bones, so the tree is preserved and
 each IdxGroup gets its own display frame.  Mario spawn points and lights are
-included.  Coins, lights, Shine Sprites and the Ambient Group are left out by default (see EXCLUDE / --exclude).  A CSV/JSON sidecar lists type, description, model name, position,
+included.  Coins, water-hit coins, lights, Shine Sprites and the Ambient Group are left out by default (see EXCLUDE / --exclude).  A CSV/JSON sidecar lists type, description, model name, position,
 rotation (degrees) and scale for every object, plus which converted model
 folder (if any) the object uses.
 
-usage: scene2pmx.py scene.bin outdir [--scale 0.125] [--name scene] [--models DIR] [--exclude coins,lights,shines,ambient|none]
+usage: scene2pmx.py scene.bin outdir [--scale 0.125] [--name scene] [--models DIR] [--exclude coins,lights,shines,ambient,watercoins|none]
 """
 import os, sys, math, json, csv, struct, argparse
 import numpy as np
@@ -28,8 +28,9 @@ EXCLUDE_TYPES = {
     'lights': {'Light'},                           # the Light Group's light positions
     'shines': {'Shine'},                           # Shine Sprites (not MonumentShine / the ChipShine picture)
     'ambient': {'AmbAry', 'AmbColor'},             # the Ambient Group (AmbAry) and its ambient colours: no transform
+    'watercoins': {'WaterHitHideObj'},             # 水ヒットコイン: hidden spots that drop a coin when sprayed
 }
-DEFAULT_EXCLUDE = ('coins', 'lights', 'shines', 'ambient')
+DEFAULT_EXCLUDE = ('coins', 'lights', 'shines', 'ambient', 'watercoins')
 
 
 def parse_exclude(txt):

@@ -15,10 +15,10 @@ blocks of PANEL_OBJECTS (100) objects, so no UI list in MikuMikuDance grows with
 in one panel made the merged file crash MMD on load). Numbers are global, so chunk files and a merged file agree.
 
 Not placements and skipped: manager nodes whose payload is text, not a transform (tiny scale).
-Left out by default (as in scene2pmx): coins, lights, Shine Sprites and the Ambient Group; --exclude none keeps them.
+Left out by default (as in scene2pmx): coins, water-hit coins, lights, Shine Sprites and the Ambient Group; --exclude none keeps them.
 
 usage: scene2morph.py scene.bin outdir [--scale 0.125] [--name scene] [--marker 0.5] [--models DIR] [--frame 0] [--chunk 50] [--merge]
-                      [--exclude coins,lights,shines,ambient|none]
+                      [--exclude coins,lights,shines,ambient,watercoins|none]
        scene2morph.py --merge-only DIR [--name scene]
 
 Merging: --merge also joins the chunk files just written into one <name>_morph.pmx/.vmd (+ <name>_morph_merged_map.csv),
@@ -201,23 +201,8 @@ def qmat(q):
 
 def check(pmx, vmd, rows, scale):
     """apply the VMD's morph weights to the written PMX the way MMD does, compare with the game transform"""
-    pos, vb, morphs = read_pmx(pmx)
-    keys = read_vmd(vmd)
-    nb = int(vb.max()) + 1
-    t = np.zeros((nb, 3)); q = np.tile([0, 0, 0, 1.0], (nb, 1)); dv = np.zeros_like(pos)
-    for name, (typ, offs) in morphs.items():
-        w = keys.get(name, (0, 0.0))[1]
-        if not w:
-            continue
-        for off in offs:
-            if typ == 1:
-                dv[off[0]] += w * np.array(off[1])
-            else:
-                t[off[0]] += w * np.array(off[1])
-                a, b = slerp0(off[2], w), q[off[0]]
-                q[off[0]] = [a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1], a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
-                             a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3], a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2]]
-    got = np.array([qmat(q[b]) @ (p + d) + t[b] for p, d, b in zip(pos, dv, vb)])
+    pos, vb, _ = read_pmx(pmx)
+    got = placed(pmx, vmd)
     worst = 0.0
     for i, r in enumerate(rows, 1):
         # the game's own way: local game-unit vertex -> scale -> rotate -> translate, then convert to MMD
@@ -244,12 +229,16 @@ def linked_only(rows):
 
 
 DEFAULT_CHUNK = 50      # objects per PMX/VMD pair; one 398-object file (556 morphs) hangs MikuMikuDance on load
+# MikuMikuDance keeps PMD's limits: the facial ("表情") display frame count is one byte, so it can list at most 255 morphs.
+# Every file that loaded had <= 117 there; the merged files that crashed had 556 and 368. A file over this limit is
+# written in compact form (see _compact).
+MMD_MORPH_LIMIT = 255
 
 
 def convert(path, outdir, scale=0.125, name='scene', marker_size=0.5, models_dir=None, frame=0, chunk=DEFAULT_CHUNK,
             only_linked=False, exclude=scene2pmx.DEFAULT_EXCLUDE):
     """chunk = objects per PMX (0 = all in one). exclude = scene2pmx.EXCLUDE_TYPES categories to leave out (default
-    coins, lights, Shine Sprites, Ambient Group; () keeps all). Returns the worst read-back error."""
+    coins, water-hit coins, lights, Shine Sprites, Ambient Group; () keeps all). Returns the worst read-back error."""
     rows, _ = scene2pmx.convert(path, outdir, scale, name, models_dir, exclude)   # also writes the bone rig + CSV/JSON
     if only_linked:
         rows = linked_only(rows); name += '_linked'
@@ -263,6 +252,19 @@ def emit(rows, srcname, outdir, scale=0.125, name='scene', marker_size=0.5, fram
     them, or as saved in scene_objects.json). Non-placements are skipped. Returns the worst read-back error."""
     skipped = [r for r in rows if not is_placement(r)]
     rows = [r for r in rows if is_placement(r)]
+    if not chunk and len(build(rows, scale, marker_size)[0]['morphs']) > MMD_MORPH_LIMIT:
+        # one file with T/R/S morphs would list more morphs than MikuMikuDance can: build it from chunks, compacted
+        import tempfile, shutil
+        tmp = tempfile.mkdtemp(prefix='scene2morph_')
+        try:
+            print('  one file would exceed the MMD morph limit (%d): building it from chunks of %d, compacted' % (
+                MMD_MORPH_LIMIT, DEFAULT_CHUNK))
+            worst = emit(rows, srcname, tmp, scale, name, marker_size, frame, DEFAULT_CHUNK)
+            merge(tmp, name, outdir)
+            shutil.move(os.path.join(outdir, name + '_morph_merged_map.csv'), os.path.join(outdir, name + '_morph_map.csv'))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+        return worst
     parts = [rows[k:k + chunk] for k in range(0, len(rows), chunk)] if chunk else [rows]
     worst, allinfo, total, keyed = 0.0, [], 0, 0
     for n, part in enumerate(parts):
@@ -373,10 +375,90 @@ def _read_part(path):
     return P
 
 
-def merge(indir, name='scene', outdir=None, parts=None):
+_MORPH_RE = re.compile(r'^([TRS])(\d{3,})(.*)$', re.S)
+
+
+def _compact(verts, morphs, keys):
+    """One morph per object instead of up to three, so a big file stays within MMD_MORPH_LIMIT:
+    T### (translation) and R### (rotation) of an object become ONE bone morph P### carrying both (same bone, so at
+    weight 1 the result is identical; in between, translation still lerps and rotation slerps), and the S### scale
+    morph is applied to the marker vertices themselves (the marker shows the object's scale at rest).
+    verts/morphs are merge()'s lists, keys a list of (name str, frame, weight). Returns (morphs, keys, info) with
+    info[index] = (placement name, scaled?)."""
+    objs = {}                                       # index -> {'T': morph, 'R': ..., 'S': ...}
+    order = []
+    for m in morphs:
+        nm = m[0].decode('utf-16-le')
+        g = _MORPH_RE.match(nm)
+        assert g, 'unexpected morph name %r' % nm
+        i = int(g.group(2))
+        if i not in objs:
+            objs[i] = {}; order.append(i)
+        objs[i][g.group(1)] = (m, g)
+    keyw = {nm: (fr, w) for nm, fr, w in keys}
+    new, newkeys, info = [], [], {}
+    for i in order:
+        o = objs[i]
+        if 'S' in o:                                # bake the scale into the marker: offsets at the keyed weight
+            m, _ = o['S']
+            w = keyw.get(_key15(m[0]), (0, 1.0))[1]
+            for vi, d in m[4]:
+                dv = np.array(struct.unpack('<3f', d)) * w
+                pre = verts[vi][0]
+                p = np.array(struct.unpack_from('<3f', pre, 0)) + dv
+                n = p / (np.linalg.norm(p) or 1.0)
+                verts[vi][0] = struct.pack('<3f', *p) + struct.pack('<3f', *n) + pre[24:]
+        tr = [o[k] for k in 'TR' if k in o]
+        if not tr:
+            info[i] = ('', 'S' in o); continue
+        (m0, g0) = tr[0]
+        t = (0.0, 0.0, 0.0); q = (0.0, 0.0, 0.0, 1.0); bone = None; fr = 0
+        for (m, g) in tr:
+            (bi, d), = m[4]
+            assert bone is None or bone == bi, 'T and R of object %d are on different bones' % i
+            bone = bi
+            if g.group(1) == 'T': t = struct.unpack_from('<3f', d, 0)
+            else: q = struct.unpack_from('<4f', d, 12)
+            fr = keyw.get(_key15(m[0]), (0, 1.0))[0]
+        pname = 'P' + g0.group(2) + g0.group(3)
+        pen = re.sub(r'^(Translation|Rotation)', 'Placement', m0[1].decode('utf-16-le'))
+        new.append([pname.encode('utf-16-le'), pen.encode('utf-16-le'), m0[2], 2, [(bone, struct.pack('<3f4f', *t, *q))]])
+        newkeys.append((pname, fr, 1.0))
+        info[i] = (pname, 'S' in o)
+    return new, newkeys, info
+
+
+def _key15(n1):
+    """the name a VMD addresses a morph by: its first 15 Shift-JIS bytes"""
+    return sjis(n1.decode('utf-16-le'), 15).split(b'\0')[0].decode('shift_jis')
+
+
+def placed(pmx, vmd):
+    """marker vertex positions after applying the VMD's morph weights to the PMX the way MMD does"""
+    pos, vb, morphs = read_pmx(pmx)
+    keys = read_vmd(vmd)
+    nb = int(vb.max()) + 1
+    t = np.zeros((nb, 3)); q = np.tile([0, 0, 0, 1.0], (nb, 1)); dv = np.zeros_like(pos)
+    for name, (typ, offs) in morphs.items():
+        w = keys.get(name, keys.get(_key15(name.encode('utf-16-le')), (0, 0.0)))[1]
+        if not w:
+            continue
+        for off in offs:
+            if typ == 1:
+                dv[off[0]] += w * np.array(off[1])
+            else:
+                t[off[0]] += w * np.array(off[1])
+                a, b = slerp0(off[2], w), q[off[0]]
+                q[off[0]] = [a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1], a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
+                             a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3], a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2]]
+    return np.array([qmat(q[b]) @ (p + d) + t[b] for p, d, b in zip(pos, dv, vb)])
+
+
+def merge(indir, name='scene', outdir=None, parts=None, compact=None):
     """Join <name>_morph_NN.pmx/.vmd chunk files in `indir` into <name>_morph.pmx/.vmd (+ a merged map CSV) in `outdir`.
     Bones, vertices, morphs and display-frame items are renumbered; identical consecutive materials are joined. The result
-    is the same file a --chunk 0 conversion writes. Returns the merged PMX path."""
+    is the same file a --chunk 0 conversion writes. compact: None = only when the file would have more than
+    MMD_MORPH_LIMIT morphs (see _compact), True/False = always/never. Returns the merged PMX path."""
     outdir = outdir or indir
     parts = parts or sorted(glob.glob(os.path.join(indir, '%s_morph_[0-9][0-9].pmx' % name)))
     if not parts:
@@ -417,6 +499,31 @@ def merge(indir, name='scene', outdir=None, parts=None):
             for t, i in items:
                 it = (t, bm(i) if t == 0 else i + m0)
                 if it not in f: f.append(it)
+    # VMD: the morph keys of every chunk, in chunk order
+    keys = []
+    for pth in parts:
+        vp = pth[:-4] + '.vmd'
+        if not os.path.exists(vp):
+            print('  warning: %s has no .vmd next to it, its keys are not merged' % os.path.basename(pth)); continue
+        d = open(vp, 'rb').read()
+        assert struct.unpack_from('<I', d, 50)[0] == 0, vp + ': bone keys are not supported'
+        n, = struct.unpack_from('<I', d, 54)
+        for k_ in range(n):
+            o_ = 58 + 23 * k_
+            keys.append((d[o_:o_ + 15].split(b'\0')[0].decode('shift_jis'),) + struct.unpack_from('<If', d, o_ + 15))
+    n_separate = len(morphs)
+    compacted = compact if compact is not None else len(morphs) > MMD_MORPH_LIMIT
+    cinfo = None
+    if compacted:
+        morphs, keys, cinfo = _compact(verts, morphs, keys)
+        ex = [k_ for k_ in frames if k_[2] == 1 and k_[0] == '表情'.encode('utf-16-le')]
+        for k_ in ex:
+            frames[k_] = [(1, i) for i in range(len(morphs))]
+        print('  compact: %d morphs > MMD limit %d -> one P### placement morph per object (T+R), scale baked into the markers: %d morphs'
+              % (n_separate, MMD_MORPH_LIMIT, len(morphs)) if compact is None else
+              '  compact: %d -> %d morphs (one P### placement morph per object, scale baked into the markers)' % (n_separate, len(morphs)))
+    if len(morphs) > MMD_MORPH_LIMIT:
+        print('  WARNING: %d morphs is more than MikuMikuDance lists (%d); load the chunk files instead' % (len(morphs), MMD_MORPH_LIMIT))
     nv, vs, ts, ms, bs, mos = len(verts), idx_size(len(verts), True), idx_size(len(texs)), idx_size(len(mats)), \
         idx_size(len(bones)), idx_size(len(morphs))
     w = bytearray(b'PMX ' + struct.pack('<fB', 2.0, 8) + bytes([0, first['nadd'], vs, ts, ms, bs, mos, first['rs']]))
@@ -425,6 +532,9 @@ def merge(indir, name='scene', outdir=None, parts=None):
     cm = first['head'][2].decode('utf-16-le')
     cm = re.sub(r'\(\d+ objects\)', '(%d objects)' % total, cm)
     cm = re.sub(r'Load \S+\.vmd', 'Load %s.vmd' % mname, cm)
+    if compacted:
+        cm = re.sub(r'T### = translation, R### = rotation, S### = scale', 'P### = placement (translation + rotation), '
+                    'scale built into the markers', cm)
     nm_ = mname.encode('utf-16-le'); cb = cm.encode('utf-16-le')
     w += txt(nm_) + txt(nm_) + txt(cb) + txt(cb)
     w += struct.pack('<i', nv)
@@ -463,19 +573,14 @@ def merge(indir, name='scene', outdir=None, parts=None):
     w += struct.pack('<ii', 0, 0)
     os.makedirs(outdir, exist_ok=True)
     pmx_path = os.path.join(outdir, mname + '.pmx'); open(pmx_path, 'wb').write(w)
-    # VMD: the morph keys of every chunk, in chunk order
-    keys, nvmd = bytearray(), 0
-    for pth in parts:
-        vp = pth[:-4] + '.vmd'
-        if not os.path.exists(vp):
-            print('  warning: %s has no .vmd next to it, its keys are not merged' % os.path.basename(pth)); continue
-        d = open(vp, 'rb').read()
-        assert struct.unpack_from('<I', d, 50)[0] == 0, vp + ': bone keys are not supported'
-        n, = struct.unpack_from('<I', d, 54); keys += d[58:58 + 23 * n]; nvmd += n
+    nvmd = len(keys)
+    vmd_path = os.path.join(outdir, mname + '.vmd')
     if nvmd:
-        with open(os.path.join(outdir, mname + '.vmd'), 'wb') as fp:
+        with open(vmd_path, 'wb') as fp:
             fp.write(sjis('Vocaloid Motion Data 0002', 30)); fp.write(sjis(mname, 20))
-            fp.write(struct.pack('<I', 0)); fp.write(struct.pack('<I', nvmd)); fp.write(keys)
+            fp.write(struct.pack('<I', 0)); fp.write(struct.pack('<I', nvmd))
+            for nm, fr, wt in keys:
+                fp.write(sjis(nm, 15)); fp.write(struct.pack('<If', fr, wt))
             fp.write(struct.pack('<III', 0, 0, 0))
     # the map CSV with the model column pointing at the merged file
     cp = os.path.join(indir, name + '_morph_map.csv')
@@ -484,6 +589,13 @@ def merge(indir, name='scene', outdir=None, parts=None):
             rows = list(csv.reader(fp))
         mi = rows[0].index('model')
         for r_ in rows[1:]: r_[mi] = mname
+        if cinfo is not None:                      # T/R/S columns -> the placement morph and whether scale is baked
+            h = rows[0]; ti, ri, si, ii = h.index('translation_morph'), h.index('rotation_morph'), h.index('scale_morph'), h.index('index')
+            out = [[c for j, c in enumerate(h) if j not in (ti, ri, si)] + ['placement_morph', 'scale_in_marker']]
+            for r_ in rows[1:]:
+                pn, sc = cinfo.get(int(r_[ii]), ('', False))
+                out.append([c for j, c in enumerate(r_) if j not in (ti, ri, si)] + [pn, 'yes' if sc else ''])
+            rows = out
         with open(os.path.join(outdir, name + '_morph_merged_map.csv'), 'w', encoding='utf-8-sig', newline='') as fp:
             csv.writer(fp).writerows(rows)
     # read the result back
@@ -491,6 +603,11 @@ def merge(indir, name='scene', outdir=None, parts=None):
     assert (len(R['verts']), len(R['bones']), len(R['morphs'])) == (nv, len(bones), len(morphs))
     assert sum(m[5] for m in R['mats']) == len(faces)
     print('  audit: %d additional UV, %d vertices, %d bones, %d morphs' % audit(pmx_path))
+    if nvmd:                                       # same placement as the chunk files, each with its own VMD
+        ref = np.concatenate([placed(pth, pth[:-4] + '.vmd') for pth in parts if os.path.exists(pth[:-4] + '.vmd')])
+        if len(ref) == nv:
+            err = float(np.abs(placed(pmx_path, vmd_path) - ref).max())
+            print('  placement check against the chunk files: max error %.1e%s' % (err, '' if err < 1e-4 else '  MISMATCH'))
     print('merged %d chunk files -> %s: %d objects, %d bones, %d morphs (%d keyed), %d vertices, %d triangles' % (
         len(parts), os.path.basename(pmx_path), total, len(bones), len(morphs), nvmd, nv, len(faces) // 3))
     return pmx_path
@@ -513,10 +630,15 @@ if __name__ == '__main__':
                         ', '.join(scene2pmx.EXCLUDE_TYPES), ','.join(scene2pmx.DEFAULT_EXCLUDE)))
     ap.add_argument('--merge', action='store_true',
                     help='after converting, also join the chunk files into one <name>_morph.pmx/.vmd (needs --chunk > 0)')
+    ap.add_argument('--compact', dest='compact', action='store_true', default=None,
+                    help='merged file: always one P### placement morph per object (default: only above %d morphs, '
+                         'the most MikuMikuDance lists)' % MMD_MORPH_LIMIT)
+    ap.add_argument('--no-compact', dest='compact', action='store_false',
+                    help='merged file: keep separate T/R/S morphs even above the MMD limit (will not load in MikuMikuDance)')
     ap.add_argument('--merge-only', metavar='DIR', help='do not convert: join the <name>_morph_NN.pmx/.vmd chunk files in DIR')
     a = ap.parse_args()
     if a.merge_only:
-        merge(a.merge_only, a.name); sys.exit(0)
+        merge(a.merge_only, a.name, compact=a.compact); sys.exit(0)
     if not (a.scene and a.outdir):
         ap.error('scene and outdir are required (or use --merge-only DIR)')
     if a.merge and not a.chunk:
@@ -524,5 +646,5 @@ if __name__ == '__main__':
     err = convert(a.scene, a.outdir, a.scale, a.name, a.marker, a.models, a.frame, a.chunk, a.linked_only,
                   scene2pmx.parse_exclude(a.exclude))
     if a.merge:
-        merge(a.outdir, a.name + ('_linked' if a.linked_only else ''))
+        merge(a.outdir, a.name + ('_linked' if a.linked_only else ''), compact=a.compact)
     sys.exit(1 if err >= 1e-4 else 0)
