@@ -33,6 +33,20 @@ EXCLUDE_TYPES = {
 DEFAULT_EXCLUDE = ('coins', 'lights', 'shines', 'ambient', 'watercoins')
 
 
+def flag_variant(tex, sy, sz):
+    """name of the flags2pmx PMX for a MapObjFlag of this texture and scale: flagwhite_8x2, flagredsun_4p3x7.
+    The game builds each flag's cloth grid from its scale (TMapObjFlag::init), so every size is its own model."""
+    f = lambda v: ('%g' % v).replace('.', 'p').replace('-', 'm')
+    return '%s_%sx%s' % (tex.lower(), f(float(sy)), f(float(sz)))
+
+
+def scale_in_model(row):
+    """True when the row's converted model already has the placement's scale built in (flags2pmx flags)"""
+    cm = row.get('converted_model') or ''
+    return row.get('type') == 'MapObjFlag' and bool(cm) and \
+        os.path.basename(os.path.dirname(cm)) == flag_variant(row['model'], row['scale'][1], row['scale'][2])
+
+
 def parse_exclude(txt):
     """'coins,lights' / 'none' / 'all' -> tuple of category names"""
     txt = (txt or '').strip().lower()
@@ -185,6 +199,8 @@ def convert(path, outdir, scale=0.125, name='scene', models_dir=None, exclude=DE
             return
         bi = add_bone(n['desc'], n['type'], pl['pos'], pl['rot'], parent, frame)
         conv = known_models.get(pl['model'].lower(), '') if pl['model'] else ''
+        if n['type'] == 'MapObjFlag' and pl['model']:      # the flag built at this placement's size (flags2pmx)
+            conv = known_models.get(flag_variant(pl['model'], pl['scale'][1], pl['scale'][2]), conv)
         if not conv and n['type'].lower() in TYPE_LINKS:
             conv = known_models.get(TYPE_LINKS[n['type'].lower()], '')
         rows.append(dict(bone=bones[bi]['name'], type=n['type'], desc=n['desc'], character=pl['character'],

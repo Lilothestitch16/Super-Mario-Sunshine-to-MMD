@@ -178,7 +178,7 @@ scene.bin is the stage's JDrama object tree: nested groups of actors, each with 
   - **Also included:** Mario's spawn/return points. (The 15 lights are left out by default; `--exclude none` brings them back.)
   - **Geometry:** one invisible triangle, so MMD loads the rig.
 - **scene/scene_objects.csv / .json** list every object: bone, type, description, character, model name, group path, game position, rotation and scale, the converted MMD position, and **`converted_model`**, the path of the matching PMX in this package. 97 placements are linked: palms, manholes, crates, weathercocks, flags, cannon, monument, bell, fence, coins, blue coins, Shine Sprites, sun billboards and the Shine chip.
-- Placing a prop: load its PMX and copy the bone's position, or the `mmd_x/y/z` and `rot_*` columns from the CSV. The scale column gives non-uniform object scales (flags use 1×8×2 and similar), which PMX bones can't hold.
+- Placing a prop: load its PMX and copy the bone's position, or the `mmd_x/y/z` and `rot_*` columns from the CSV. The scale column gives non-uniform object scales, which PMX bones can't hold. Flags (1×8×2 and similar) are the exception: their scale is built into their own PMX (see "Flags at their scene size"), and they link to that.
 - Checked against map.pmx: Mario, the cannon and all NPCs sit exactly on the ground surface beneath them.
 
 ```
@@ -220,6 +220,15 @@ python tools/scene2morph.py --merge-only DIR [--name scene]
 ```
 It also writes the bone rig (`scene.pmx`, CSV, JSON), so pass `--models` to keep the model links. `build_all.sh` runs it, and `batch_bmd2mmd.py` converts a `scene.bin` found in its input folder (`--no-scene` skips it).
 
+**`batch_bmd2mmd.py` and old textures:** after the models, a **`[ddsmips]`** pass checks every DDS in `<outdir>`. Textures left there by an earlier version get their generated mip levels rebuilt alpha-weighted (see "Textures"); textures converted in this run, and ones already fixed, are reported as already right. It runs before the scene steps, so `flags2pmx` copies repaired flag textures. `--no-ddsmips` skips it.
+
+**`batch_bmd2mmd.py` and scene.bin:** after the models, it runs three steps for each scene.bin, each with its own line in the console and in `batch_log.txt`:
+1. **`[flags]` flags2pmx:** the scene's flags at their scene.bin size → `<outdir>/bti_pmx/<flag>_<y>x<z>/`. Textures are the flag `.bti` files found anywhere under the input folder (in the game's layout, `scene/mapObj/flagWhite.bti` etc.), else flags bti2pmx already put in `<outdir>/bti_pmx/`. A flag with no texture is named in the log and skipped. This runs before scene2morph so the flag placements link to their sized PMX.
+2. **`[sun]` sun2pmx:** the SunModel billboard → `<outdir>/sun/`. The size comes from the SunModel scale; when the input folder has `sun/model.bmd` (the game's layout), it gives the exact size. `--sun-model` picks another file, `--sun-texture` adds the sprite art.
+3. **`[scene]` scene2morph**, as before.
+
+`--no-flags` and `--no-sun` skip steps 1 and 2.
+
 ## Batch animation converter (`tools/batch_anim2vmd.py`)
 Converts every `.bck` and `.btk` in a folder (recursively) to VMD. Each animation is matched to its `.bmd` by name (`democannon_dom.bck` → `democannon_dom.bmd`, then `democannon.bmd`; a `prefix-` is ignored; a model in the same folder wins; failing that, a same-folder model sharing the first name part, so `eggyoshi_true.bck` finds `eggyoshi_normal.bmd`).
 ```
@@ -246,16 +255,19 @@ python tools/scene2pmm.py scene.bin <package folder> delfino_plaza.pmm --root "C
 or `PMM_ROOT="C:\MMD\UserFile\SMS" sh tools/build_all.sh ...`. Options: `--no-stage`, `--with-rig` (also loads scene.pmx), `--max-models` (a PMM holds at most 255 models).
 
 **Limitations:**
-- 12 objects have non-uniform scale, which bones can't hold: flags at 1×8×2 to 1×4.3×7, and the decoy crates at ×2. They load at their model's own size.
+- The 9 flags load at their scene.bin size, from the sized flag PMX files (see "Flags at their scene size"). The 3 decoy crates at ×2 are the only placements left with a scale bones can't hold; they load at their model's own size.
 - The layout follows the PMM v2 format as implemented by nanoem, and `tools/check_pmm.py` walks every field of the file. It hasn't been opened in MikuMikuDance itself.
 
 ## Sun (`sun/`, `tools/sun2pmx.py`)
-The game draws the sun as a **billboard sprite** at scene.bin's `SunModel` (`太陽モデル`): game position (200000, 500800, 197800), scale 30. `SunMgr` adds a lens flare. (`billboard_sun` / `太陽の看板` are different objects, the rotating sun signboards.)
+The game draws the sun from scene.bin's `SunModel` (`太陽モデル`): game position (200000, 500800, 197800), scale 30. `SunMgr` adds a lens flare. From the decompiled `TSunModel` (doldecomp/sms, `src/Camera/sunmodel.cpp`):
+- **The position is only a direction.** Every frame the sun model (`/scene/sun/model.bmd` with a scrolling `model.btk`) is placed **250,000 game units from the camera**, toward the SunModel position.
+- **The scale sets the size.** On load the game multiplies it by **0.4**, so scale 30 → **12** on every axis (rotation is 0).
+- **`sun.fx`'s disc radius comes from that scale:** 0.014 × 12 = 0.168 is the game's sun-visibility ring in screen coordinates, which at the default gameplay field of view (50°) is **4.48°** (it was a hard-coded 3° before). With the real model, `--sun-model model.bmd` gives the exact size instead: atan(model radius × scale × 0.4 / 250000). `--fovy` changes the field of view used for the estimate. (`billboard_sun` / `太陽の看板` are different objects, the rotating sun signboards.)
 - **The PMX:** `sun.pmx` has one quad and a **`sun` bone** resting at the SunModel position (25000, 62600, -24725 in MMD units). That's 60.7° up, the same direction as the PMM light and the sun used for the baked channels.
 - **The effect:** `sun.fx` keeps the quad facing the camera and places it along the camera-to-sun direction at a fixed distance inside the sky dome, with a constant angular size. MMD's far clip never cuts it off, and buildings still hide it.
 - **In the PMM:** it's loaded right after the sky. Move the `sun` bone to move the sun.
-- **Controls:** distance, disc radius (degrees), glow size, sun and glow colors, intensity.
-- **No game texture yet:** the sprite is a generated disc and glow, because none of the uploads contain the sun texture. To use the real one: `python tools/sun2pmx.py scene.bin <package> --texture sun.bti` (or set `SUN_TEXTURE` for build_all.sh).
+- **Controls:** distance, disc radius (degrees; default from the SunModel scale), glow size, sun and glow colors, intensity.
+- **No game texture yet:** the sprite is a generated disc and glow, because none of the uploads contain the sun texture. To use the real one: `python tools/sun2pmx.py scene.bin <package> --texture sun.bti --sun-model model.bmd` (both from the stage archive's `sun/` folder; or set `SUN_TEXTURE` for build_all.sh).
 - The lens flare (`SunMgr`) isn't reproduced.
 
 ## Particle effects (`tools/jpa2pmx.py`)
@@ -280,6 +292,23 @@ Each .jpa (JEFFjpa1) becomes a **particle carrier PMX**: N quads (the most parti
 
 `scene.pmx` links the three Pinna fountain placements to `effects/ms_pinna_funsui`.
 
+### Baked particles for plain MMD (`jpa2pmx.py --bake`)
+`--bake` writes three more files next to each effect's normal PMX/.fx. They play the same particles in plain MikuMikuDance, no MME needed:
+
+| file | what it holds |
+|---|---|
+| `<name>_baked.pmx` | one bone `p###` per particle (child of `emitter`) carrying **crossed quads**: 3 for billboards, 2 for Y-billboards and for velocity-stretched shapes (Direction/Stripe/Line), which the bone turns onto the particle's velocity. One material per particle. The quads rest collapsed at the bone and get their size from morphs, so a dead particle is simply size 0. |
+| `<name>_baked.vmd` | bone keys: each particle's position (and direction for stretched shapes) |
+| `<name>_baked_morph.vmd` | morph keys: per-particle size `p###_size` (or `p###_sx` / `p###_sy` when X and Y scale differently), per-particle fade `p###_fade` (material morph: alpha × (1 − weight)), and the texture scroll UV morphs `uv_scroll_u` / `uv_scroll_v` |
+
+- **How it's made:** the emitter is simulated ahead of time with the vertex shader's own math, ported 1:1 with the same per-particle random numbers, once per MMD frame (30 game frames per second, MMD frame 0 = effect frame 0). Keys that linear interpolation already reproduces are dropped. Reading the files back and evaluating them like MMD matches the simulation within 0.00002 MMD units on every corner, every particle, every frame.
+- **Length:** one cycle for burst effects, 300 frames (10 s) for continuous ones; `--bake-frames N` changes it.
+- **Using it:** load `<name>_baked.pmx`, then both VMDs onto it. Move the `emitter` bone to place it, as with the MME version.
+- **With MME:** `<name>_baked.emd` applies the same `<name>.fx`, which draws one camera-facing quad per particle and ignores the baked bones and morphs (the other crossed quads are skipped). Leave the effect's Start frame / Speed at 0 / 1 and it stays in step with the VMDs.
+- **Without MME, by design:** quads face fixed directions (crossed) rather than the camera; particle spin isn't baked; additive blending becomes normal alpha blending; colour uses the first colour of the colour ramp (the ramp's alpha is in the fade keys); texture scroll moves the whole texture by timeline frame rather than per particle age. These are printed as notes.
+- **MMD morph limit:** MMD lists at most 255 morphs. If particles × morphs per particle would exceed it, the fade morphs are left out first, and the tool says which `--max-particles` fits.
+- The six effects in `effects/` are not baked yet: their .jpa sources aren't in the package. With them: `python tools/jpa2pmx.py *.jpa -o effects --bake`.
+
 ## Joint animation (`tools/bck2vmd.py`)
 Converts a .bck to a .vmd for the PMX that bmd2mmd made from the same .bmd. Every frame is evaluated with J3D's Hermite curves, the animated joint matrices are composed as J3D does, and each bone gets the VMD translation/rotation that reproduces them in MMD. This was checked against MMD's skinning formula with a synthetic animation: maximum error 6e-14 units. VMD bones can't scale, so scale tracks become keys for per-axis vertex morphs `<joint>_sx/_sy/_sz`, which bmd2mmd adds with `--scale-morphs <joint>|all`.
 
@@ -293,6 +322,9 @@ python tools/bck2vmd.py democannon_dom.bmd democannon_dom.bck out/democannon_dom
 ## Textures (DDS)
 - CMPR textures (the game's S3TC variant) are converted block-for-block to **DXT1**, with no re-compression. The game's own mip levels are kept bit-exact, and any missing levels down to 1×1 are generated and DXT1-encoded.
 - Every other format (I4, I8, IA4, IA8, RGB565, RGB5A3, RGBA8, paletted) becomes **A8R8G8B8**. The game's mip levels are kept and the rest are generated.
+- **Many game textures ship with few mip levels:** in map.bmd most have 1 or 2 (e.g. `A_billyane_25n` 1, `A_objA09` 2, `A_tamatekari06` 5), which is what tools that copy the game data show (e.g. BrawlBox on a converted .brres). Every DDS here still has a complete chain down to 1×1.
+- **Generated levels weight colour by alpha.** CMPR/DXT1 store transparent texels as black, and a plain box filter mixed that black into the visible texels: cut-out edges (curtains, fences, icons, palm leaves) came out up to ~85/255 darker in the smaller levels, i.e. dark outlines at a distance. The filter now averages colour only over visible texels, while alpha is still averaged normally. All DDS files in this package were rebuilt (46 of 85 changed; opaque textures are unaffected).
+- **`tools/ddsmips.py FILE_OR_FOLDER`** fixes DDS files converted with the earlier filter, without the source models. It recognises which levels the game shipped (checked against map.bmd: right for all 31 textures), keeps them byte for byte, and regenerates only the generated ones. The result is byte-identical to a fresh conversion. `--dry-run` only reports.
 - PMX texture paths and every .fx `ResourceName` point at the .dds files. `--tex png` brings back PNG output.
 
 ## Indirect texturing (seaindirect)
@@ -329,13 +361,30 @@ Turns any .bti into a textured PMX plus a matching `.fx` (open the .pmx, then as
 
 Included in bti_pmx/: flagmonte, flagredsun and flagwhite (flags with wave), and wave (a 200×400 ground plane with alpha blending).
 
+### Flags at their scene size (`tools/flags2pmx.py`)
+The flag placements in scene.bin carry scales like 1×8×2, but the game doesn't scale a flag model. From the decompiled `TMapObjFlag::init` (doldecomp/sms, `src/MoveBG/MapObjFlag.cpp`), it builds each flag's cloth grid from the scale (scale X is unused):
+- **Size:** width 100 × scale.z game units along the flag's local Z from the pole, in columns 50 units wide; height 100 × scale.y along local Y, in rows 100 units tall. The top row sits one row below the full height, as in the game.
+- **Flutter:** each vertex moves sideways by 20 × scale.z × (column / columns) × sin(phase − column × 125/scale.z + row × 130/scale.y) degrees; the phase starts at random and advances 4° per game frame.
+- **Look:** unlit (texture colour only), no blending, alpha test (alpha > 0), double sided.
+
+`flags2pmx.py scene.bin <package>` writes one PMX per distinct texture and size into `bti_pmx/`, with the exact grid and an `.fx` that runs the game's flutter on the MMD timeline (Flutter speed, Start phase and Amplitude sliders):
+
+| model | texture, scale y × z | grid | size (MMD units) | placements |
+|---|---|---|---|---|
+| flagwhite_8x2 | flagWhite, 8 × 2 | 4 × 8 | 18.75 × 87.5 | 4 |
+| flagmonte_8x2 | flagMonte, 8 × 2 | 4 × 8 | 18.75 × 87.5 | 3 |
+| flagredsun_4p3x7 | flagRedsun, 4.3 × 7 | 14 × 4 | 81.25 × 40.3 | 1 |
+| flagredsun_3p8x6 | flagRedsun, 3.8 × 6 | 12 × 3 | 68.75 × 31.7 | 1 |
+
+`scene2pmx` links each flag placement to the PMX of its size (`converted_model`), and `scene2pmm` places them at scale 1. Checked against the game's transform, every grid corner of all 9 flags in the PMM lands within 0.0001 MMD units. Without MME the flags show flat. `build_all.sh` runs this before `scene2pmx`. The unsized `bti_pmx/flagwhite` etc. from bti2pmx stay for free use.
+
 ## Rebuilding everything
 `sh tools/build_all.sh <folder with the game files> <outdir>` regenerates every model, texture, shader, .emd and the scene rig in one go. Files are matched by name (map.bmd, sky.bmt, sea.btk, scene.bin ...).
 
 ## Re-running
 To convert a whole folder of `.bmd` files (recursively), keeping the BMD normals and checking each written PMX against its source:
 ```
-python tools/batch_bmd2mmd.py <input folder> <outdir> [--scale 0.125] [--tex dds|png] [-v]
+python tools/batch_bmd2mmd.py <input folder> <outdir> [--scale 0.125] [--tex dds|png] [--no-ddsmips] [--no-flags] [--no-sun] [--sun-model FILE] [--sun-texture FILE] [-v]
 ```
 A same-named `.bmt` / `.btk` next to a model is applied automatically. A `scene.bin` is converted too: it is looked for in the input folder, then up to 4 folders above it (in the game's layout it sits above the model folders), or give it with `--scene path/to/scene.bin`; `--no-scene` skips it. Failures don't stop the batch; see `batch_log.txt`.
 
@@ -346,9 +395,10 @@ python tools/bmd2mmd.py some_model.bmd outdir --name name [--scale 0.125] [--bmt
 python tools/bti2png.py *.bti -o outdir [--format dds|png]   (DDS by default)
 python tools/sun2pmx.py scene.bin package_dir [--texture sun.bti]
 python tools/scene2pmm.py scene.bin package_dir out.pmm [--root WINPATH]
-python tools/jpa2pmx.py effect.jpa -o outdir
+python tools/jpa2pmx.py effect.jpa -o outdir [--bake [--bake-frames N]]
 python tools/bck2vmd.py model.bmd anim.bck out.vmd
 python tools/batch_anim2vmd.py <folder with .bmd/.bck/.btk> <outdir> [--with-pmx]   (all .bck and .btk to VMD)
 python tools/bti2pmx.py flag.bti -o outdir [--mode flag|plane|board] [--width W] [--segments N] [--bones N] [--no-wave] [--blend ...]
+python tools/flags2pmx.py scene.bin <package> [--bti DIR]
 ```
 Requires Python 3, numpy and Pillow.

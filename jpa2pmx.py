@@ -7,11 +7,15 @@ spawn timing, emitter volume, initial velocity, drag, fields, alpha/scale timing
 tables, the JPA TEV colour combine, blending and alpha test.  Move/rotate the emitter bone
 (or give it an outside parent) to place the effect.
 
-usage: jpa2pmx.py effect.jpa [...] -o outdir [--scale 0.125] [--max-particles 1024]
+With --bake it also writes <name>_baked.pmx + <name>_baked.vmd (bone keys) + <name>_baked_morph.vmd (size,
+fade and UV-scroll morph keys): the same particles simulated ahead of time, as crossed quads that play in plain
+MikuMikuDance without MME (see jpa_bake.py).  The .fx still works on the baked PMX.
+
+usage: jpa2pmx.py effect.jpa [...] -o outdir [--scale 0.125] [--max-particles 1024] [--bake [--bake-frames N]]
 """
-import os, math, struct, argparse
+import os, math, struct, argparse, zlib
 import numpy as np
-import jpa, gxtex, dds
+import jpa, gxtex, dds, jpa_bake
 from bmd2mmd import write_pmx, write_emd, safe_ident
 
 ST_BF = ['ZERO', 'ONE', 'SRCCOLOR', 'INVSRCCOLOR', 'SRCCOLOR', 'INVSRCCOLOR', 'SRCALPHA', 'INVSRCALPHA', 'DESTALPHA', 'INVDESTALPHA']
@@ -61,7 +65,7 @@ def particle_budget(b):
     return max(1, int(math.ceil(n))), per_frame
 
 
-def convert(path, outdir, scale=0.125, max_particles=1024):
+def convert(path, outdir, scale=0.125, max_particles=1024, bake=False, bake_frames=None):
     r = jpa.parse(path)
     import re
     name = safe_ident(re.sub(r'^[0-9a-f]{8}-', '', os.path.splitext(os.path.basename(path))[0]))
@@ -98,7 +102,7 @@ def convert(path, outdir, scale=0.125, max_particles=1024):
     n, per_frame = particle_budget(b)
     if n > max_particles:
         notes.append('particle budget %d clamped to %d' % (n, max_particles)); n = max_particles
-    rng = np.random.default_rng(abs(hash(name)) % (2 ** 32))
+    rng = np.random.default_rng(zlib.crc32(name.encode()))   # fixed per effect: the .fx and a baked VMD agree
     rnd = rng.random((n, 8))
 
     # ---- geometry: 4 verts per particle, all at the emitter origin
@@ -195,12 +199,43 @@ def convert(path, outdir, scale=0.125, max_particles=1024):
     fx = fx.replace('ACOND', S['P']['acond'])
     open(os.path.join(d, name + '.fx'), 'w', encoding='utf-8').write(fx)
     write_emd(os.path.join(d, name + '.emd'), name + '.fx')
+    baked = None
+    if bake:
+        BP = dict(src=os.path.basename(path), n=n, per_frame=float(per_frame), continuous=b['max_frame'] <= 0,
+                  start=b['start_frame'], life=float(life), life_rndm=b['life_time_rndm'], volume=b['volume_type'],
+                  vsize=float(b['volume_size']), vsweep=b['volume_sweep'] or 1.0, vminrad=b['volume_min_rad'],
+                  fixed_interval=bool(b['flags'] & 2), divn=float(max(1, b['div_number'])), omni=b['vel_omni'],
+                  axis=b['vel_axis'], vrnd=b['vel_rndm'], vdir=vel_dir, spread=b['spread'], vratio=b['init_vel_ratio'],
+                  edir=b['dir'], etrans=b['trans'], escale=b['scale'], erot=Rm.tolist(), drag=drag,
+                  drag_rndm=b['air_resist_rndm'], accel=accel.tolist(), cvel=const_vel.tolist(), rdrift=rand_drift,
+                  base_size=s['base_size'], axial=shape_axial, yonly=s['shape'] == 10,
+                  prm=s['color_prm'], env=s['color_env'], prm_anim=s['prm_anim'], env_anim=s['env_anim'],
+                  ramp_len=max(1, s['color_anim_max'] or 1), color_in=s['color_in_select'],
+                  a_en=esp['alpha_enable'], a_in_t=esp['alpha_in_timing'], a_out_t=esp['alpha_out_timing'],
+                  a_in=esp['alpha_in'], a_base=esp['alpha_base'], a_out=esp['alpha_out'],
+                  s_en=esp['scale_enable'], s_in_t=esp['scale_in_timing'], s_out_t=esp['scale_out_timing'],
+                  s_in=esp['scale_in'], s_out=esp['scale_out'], units=scale, loop_len=loop_len,
+                  tiling=s['tiling'] if all(s['tiling']) else (1.0, 1.0),
+                  scroll=s['tex_scroll'], inc=s['tex_inc_trans'])
+        frames = bake_frames or (loop_len if b['max_frame'] > 0 else 300)
+        if esp['rot_enable'] and not shape_axial:
+            notes.append('baked: particle spin is drawn by the .fx only (crossed quads have no screen plane)')
+        if blend_mode == 1 and bdst == 1:
+            notes.append('baked: additive blending needs the .fx; plain MMD draws the baked quads alpha-blended')
+        if has_ramp:
+            notes.append('baked: plain MMD uses the first colour of the colour ramp (its alpha is in the fade keys)')
+        baked = jpa_bake.bake(BP, rnd, d, name, frames, 'tex\\' + main_tex[0] if main_tex else None, write_pmx, notes)
+        write_emd(os.path.join(d, name + '_baked.emd'), name + '.fx')
     print('%s: %s %d particles, %s, texture %s%s -> %s' % (
         os.path.basename(path), jpa.SHAPE_NAMES[s['shape']], n, 'continuous' if b['max_frame'] <= 0 else 'burst',
         main_tex[0] if main_tex else '-', ' + ramp' if has_ramp else '', os.path.join(d, name + '.pmx')))
+    if baked:
+        print('   baked: %d particles x %d crossed quads, %d frames -> %s_baked.pmx (%d morphs), %s_baked.vmd (%d bone keys), '
+              '%s_baked_morph.vmd (%d morph keys)' % (baked['particles'], baked['quads'], baked['frames'], name, baked['morphs'],
+                                                     name, baked['bone_keys'], name, baked['morph_keys']))
     for x in notes:
         print('   note:', x)
-    return d
+    return (d, baked) if bake else d
 
 
 FX_TEMPLATE = r'''// %(name)s.fx - JParticle emitter %(src)s, generated by jpa2pmx
@@ -208,6 +243,8 @@ FX_TEMPLATE = r'''// %(name)s.fx - JParticle emitter %(src)s, generated by jpa2p
 %(notes)s
 // Vertex layout (4 AddUV slots like every converted PMX; particle carriers reuse them for particle data):
 // UV = quad corner, AddUV1 = (particle index, rnd0, rnd1, rnd2), AddUV2 = white, AddUV3 = (rnd3..rnd6), AddUV4 = 0
+// On <name>_baked.pmx (jpa2pmx --bake) AddUV4 = (crossed-quad slot, corner u, corner v, 1): the effect draws slot 0
+// only, as one camera-facing quad, and ignores the baked bones/morphs (its own fade replaces the fade morphs).
 // The emitter follows the PMX bone "emitter". Time follows the MMD timeline (30 game frames per second).
 
 float4x4 ViewProjMatrix : VIEWPROJECTION;
@@ -261,8 +298,9 @@ texture2D Ramp < string ResourceName = "tex/%(name)s_colorramp.dds"; >;
 sampler2D RampSamp = sampler_state { texture = <Ramp>; MINFILTER = POINT; MAGFILTER = POINT; MIPFILTER = NONE; ADDRESSU = CLAMP; ADDRESSV = CLAMP; };
 #endif
 
-struct VS_IN  { float4 Pos : POSITION; float2 Tex : TEXCOORD0; float4 Add1 : TEXCOORD1; float4 Add2 : TEXCOORD2; float4 Add3 : TEXCOORD3; };
-struct VS_OUT { float4 Pos : POSITION; float2 Tex : TEXCOORD0; float4 Prm : COLOR0; float4 Env : COLOR1; };
+struct VS_IN  { float4 Pos : POSITION; float2 Tex : TEXCOORD0; float4 Add1 : TEXCOORD1; float4 Add2 : TEXCOORD2; float4 Add3 : TEXCOORD3;
+                float4 Add4 : TEXCOORD4; };
+struct VS_OUT { float4 Pos : POSITION; float2 Tex : TEXCOORD0; float4 Prm : COLOR0; float4 Env : COLOR1; float Baked : TEXCOORD1; };
 
 float3 RandDir(float u, float v)
 {
@@ -291,6 +329,10 @@ VS_OUT VS(VS_IN In)
     VS_OUT Out = (VS_OUT)0;
     float i = In.Add1.x;
     float4 r0 = float4(In.Add1.yzw, In.Add3.x), r1 = In.Add3.yzww;
+    bool baked = In.Add4.w > 0.5;                       // jpa2pmx --bake PMX
+    if (baked && In.Add4.x > 0.5) { Out.Pos = float4(0, 0, 0, 0); return Out; }   // crossed-quad slots 1, 2: unused here
+    float2 corner = baked ? In.Add4.yz : In.Tex;
+    Out.Baked = baked ? 1 : 0;
 
     // ---- spawn time and age (game frames)
     float frame = (Time * 30.0 - StartFrame) * SpeedScale;
@@ -342,14 +384,14 @@ VS_OUT VS(VS_IN In)
     float2 scl = 1;
     if (S_EN) scl = float2(Timing(p, S_IN_T, S_OUT_T, S_IN.x, 1, S_OUT.x), Timing(p, S_IN_T, S_OUT_T, S_IN.y, 1, S_OUT.y));
     float2 halfSize = BASE_SIZE * scl * 25.0 * UNITS * SizeScale;
-    float2 c = In.Tex * 2 - 1;
+    float2 c = corner * 2 - 1;
     float3 right = ViewMatrixInverse[0].xyz, up = ViewMatrixInverse[1].xyz;
     if (Y_BILLBOARD) up = float3(0, 1, 0);
     if (AXIAL && length(wvel) > 1e-5) {
         float3 dir = normalize(wvel);
         float3 side = normalize(cross(dir, ViewMatrixInverse[2].xyz) + 1e-6);
         right = dir; up = side;
-        c.x = In.Tex.x;                 // anchored at the particle, extending along the velocity
+        c.x = corner.x;                 // anchored at the particle, extending along the velocity
         halfSize.x *= 2;
     }
     if (R_EN && !AXIAL) {
@@ -359,7 +401,7 @@ VS_OUT VS(VS_IN In)
     }
     float3 wpos = center + right * c.x * halfSize.x + up * c.y * halfSize.y;
     Out.Pos = mul(float4(wpos, 1), ViewProjMatrix);
-    Out.Tex = In.Tex * TILING;
+    Out.Tex = corner * TILING;
 
     // ---- colours
     float4 prm = PRM, env = ENV;
@@ -388,7 +430,7 @@ float4 PS(VS_OUT In) : COLOR0
 #endif
     float A = round(saturate(c.a) * 255);
     clip((ACOND) ? 1 : -1);
-    c.a *= MatDiffuse.a;
+    c.a *= (In.Baked > 0.5) ? 1.0 : MatDiffuse.a;      // baked PMX: its fade morphs are for plain MMD
     return saturate(c);
 }
 
@@ -406,6 +448,11 @@ if __name__ == '__main__':
     ap.add_argument('files', nargs='+'); ap.add_argument('-o', '--outdir', default='.')
     ap.add_argument('--scale', type=float, default=0.125)
     ap.add_argument('--max-particles', type=int, default=1024)
+    ap.add_argument('--bake', action='store_true',
+                    help='also write <name>_baked.pmx + _baked.vmd (bones) + _baked_morph.vmd (size/fade/UV morphs) '
+                         'for plain MMD')
+    ap.add_argument('--bake-frames', type=int, default=None,
+                    help='frames to bake (default: one cycle for bursts, 300 = 10 s for continuous emitters)')
     a = ap.parse_args()
     for fn in a.files:
-        convert(fn, a.outdir, a.scale, a.max_particles)
+        convert(fn, a.outdir, a.scale, a.max_particles, a.bake, a.bake_frames)

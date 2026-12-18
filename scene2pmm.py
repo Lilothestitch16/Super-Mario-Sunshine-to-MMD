@@ -236,7 +236,8 @@ def build(scene_path, pkg, out_pmm, root=None, scale=0.125, stage=True, with_rig
             continue
         if len(instances) >= max_models:
             skipped += 1; continue
-        add(r['converted_model'], r['desc'] or r['type'], r['type'], r['pos'], r['rot'], r['scale'])
+        add(r['converted_model'], r['desc'] or r['type'], r['type'], r['pos'], r['rot'],
+            (1, 1, 1) if scene2pmx.scale_in_model(r) else r['scale'])      # sized flags: scale is in the model
     # light from the game's object sun (scene.bin), MMD light direction points from the light
     sun = np.array([200000.0, 500000.0, -200000.0]); direction = -sun / np.linalg.norm(sun)
     light = dict(color=(154 / 255,) * 3, direction=tuple(direction))

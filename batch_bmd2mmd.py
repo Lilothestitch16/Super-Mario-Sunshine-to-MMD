@@ -1,5 +1,14 @@
 """batch_bmd2mmd: convert every .bmd in a folder (recursively) to PMX with bmd2mmd.
-A scene.bin found there (or in a folder above it, or given with --scene) is converted too (scene2morph: PMX with Translation/Rotation/Scale morphs + VMD), after the models.
+After the models, ddsmips checks every DDS in <outdir> (--no-ddsmips skips it): textures written by an earlier
+version (plain box filter: dark outlines at cut-out edges in the smaller mip levels) get their generated levels
+rebuilt alpha-weighted, keeping the game's levels byte for byte; textures converted in this run are already right.
+
+A scene.bin found there (or in a folder above it, or given with --scene) is converted too, after the models:
+  flags2pmx  the scene's flags at their scene.bin size -> <outdir>/bti_pmx/<flag>_<y>x<z>/ (textures: the flag .bti
+             files found under the input folder, e.g. scene/mapObj/, or flags already in <outdir>/bti_pmx/)
+  sun2pmx    the SunModel as a billboard -> <outdir>/sun/ (size from its scale; exact with sun/model.bmd when the
+             input folder has one, --sun-texture for the sprite art)
+  scene2morph  PMX with Translation/Rotation/Scale morphs + VMD, linked to the converted models and flags
 
 usage: python batch_bmd2mmd.py <input folder or .bmd> <outdir> [--scale 0.125] [--tex dds|png]
 
@@ -14,7 +23,7 @@ separately: the game stores nothing to be exact to there.
 """
 import argparse, contextlib, io, os, struct, sys, traceback
 import numpy as np
-import bmd2mmd, j3d, scene2morph
+import bmd2mmd, j3d, scene2morph, flags2pmx, sun2pmx, ddsmips
 
 # same per-model options as build_all.sh
 PRESETS = {'belldolpic': dict(kalpha_morphs=[0]), 'monumentshine': dict(kalpha_morphs=[0])}
@@ -151,6 +160,13 @@ def main():
                     help='also join the scene morph chunk files into one scene_morph.pmx/.vmd (all objects in one file)')
     ap.add_argument('--no-scene-linked', action='store_true',
                     help='skip scene_linked_morph.pmx/.vmd (only the ~100 objects that have a converted model, one small file)')
+    ap.add_argument('--no-flags', action='store_true', help='skip flags2pmx (flags at their scene.bin size)')
+    ap.add_argument('--no-sun', action='store_true', help='skip sun2pmx (the SunModel billboard)')
+    ap.add_argument('--no-ddsmips', action='store_true',
+                    help='skip the ddsmips pass over the DDS files in <outdir> (rebuilds old-filter mip levels)')
+    ap.add_argument('--sun-texture', metavar='FILE', help='sun sprite art for sun2pmx (.bti/.png/.dds)')
+    ap.add_argument('--sun-model', metavar='MODEL.BMD',
+                    help='the game\'s sun/model.bmd for the exact sun size (default: sun/model.bmd under the input, if any)')
     ap.add_argument('--btk-shader', action='store_true', help='bake .btk into the shaders instead of UV morphs + VMD')
     ap.add_argument('--btk-loops', type=int, default=1, help='times the .btk animation repeats in its VMD')
     ap.add_argument('-v', '--verbose', action='store_true', help='show the full converter output')
@@ -201,7 +217,70 @@ def main():
             if a.verbose:
                 say(buf.getvalue())
             say(line)
+        # ddsmips: DDS files left in <outdir> by an earlier version (before the scene steps, which copy flag textures)
+        if not a.no_ddsmips:
+            buf = io.StringIO(); counts = {}
+            try:
+                for root, dirs, fs in os.walk(a.outdir):
+                    dirs.sort()
+                    for f in sorted(fs):
+                        if not f.lower().endswith('.dds'):
+                            continue
+                        fp_ = os.path.join(root, f)
+                        res = ddsmips.fix(fp_)
+                        key = ('rebuilt' if 'rebuilt' in res else 'already right' if res.startswith('nothing') else
+                               'no mip levels' if res.startswith('no mip') else 'not from dds.py')
+                        counts[key] = counts.get(key, 0) + 1
+                        buf.write('%s: %s\n' % (os.path.relpath(fp_, a.outdir), res))
+                status = 'ok  %d DDS files: %s' % (sum(counts.values()), ', '.join(
+                    '%d %s' % (counts[k], k) for k in ('rebuilt', 'already right', 'no mip levels', 'not from dds.py')
+                    if counts.get(k)) or '-')
+            except Exception as e:
+                failed.append('ddsmips'); status = 'FAILED  %s: %s' % (type(e).__name__, e)
+                buf.write(traceback.format_exc())
+            line = '[ddsmips] %s: %s' % (a.outdir, status)
+            log.write('%s\n%s\n' % (line, buf.getvalue()))
+            if a.verbose:
+                say(buf.getvalue())
+            say(line)
+        in_root = a.input if os.path.isdir(a.input) else os.path.dirname(a.input)
         for path, rel in scenes:
+            pkg = os.path.join(a.outdir, rel)
+            # flags first: scene2morph links the flag placements to the PMX of their size
+            if not a.no_flags:
+                buf = io.StringIO()
+                try:
+                    with contextlib.redirect_stdout(buf):
+                        done = flags2pmx.convert(path, pkg, [in_root, os.path.dirname(path)], a.scale)
+                    missing = sorted(set(done.pop('_missing', [])))
+                    status = 'ok  %d flag sizes -> %s' % (len(done), ', '.join('bti_pmx/' + n for n in done.values()) or '-')
+                    if missing:
+                        status += '  (no texture for %s: put its .bti in the input folder)' % ', '.join(missing)
+                except (Exception, SystemExit) as e:
+                    failed.append(os.path.join(rel, 'scene.bin flags'))
+                    status = 'FAILED  %s: %s' % (type(e).__name__, e); buf.write(traceback.format_exc())
+                line = '[flags] %s: %s' % (os.path.join(rel, 'scene.bin'), status)
+                log.write('%s\n%s\n' % (line, buf.getvalue()))
+                if a.verbose:
+                    say(buf.getvalue())
+                say(line)
+            if not a.no_sun:
+                buf = io.StringIO()
+                try:
+                    sun_model = a.sun_model or next((p_ for p_, r_ in find_models(in_root)
+                                                     if os.path.basename(r_).lower() == 'sun'
+                                                     and os.path.basename(p_).lower() == 'model.bmd'), None)
+                    with contextlib.redirect_stdout(buf):
+                        sun2pmx.convert(path, pkg, a.sun_texture, a.scale, sun_model)
+                    status = 'ok  ' + next(l.strip() for l in buf.getvalue().splitlines() if 'disc radius' in l)
+                except (Exception, SystemExit) as e:
+                    failed.append(os.path.join(rel, 'scene.bin sun'))
+                    status = 'FAILED  %s: %s' % (type(e).__name__, e); buf.write(traceback.format_exc())
+                line = '[sun] %s: %s' % (os.path.join(rel, 'scene.bin'), status)
+                log.write('%s\n%s\n' % (line, buf.getvalue()))
+                if a.verbose:
+                    say(buf.getvalue())
+                say(line)
             label = os.path.join(rel, 'scene.bin')
             buf = io.StringIO()
             try:

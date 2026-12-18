@@ -4,7 +4,8 @@ CMPR (GX's S3TC variant) is transcoded block-for-block to DXT1, so no
 re-compression loss: GX stores 2x2 sub-blocks per 8x8 tile with big-endian
 endpoints and MSB-first indices; DXT1 wants linear 4x4 blocks, little-endian
 endpoints and LSB-first indices.  Levels the game didn't ship are generated with
-a box filter (and DXT1-encoded with a simple min/max-axis fitter for CMPR).
+a 2x2 box filter that weights colour by alpha (so transparent texels, stored black, don't darken cut-out edges)
+(and DXT1-encoded with a simple min/max-axis fitter for CMPR).
 Every other GX format becomes 32-bit A8R8G8B8 with mips.
 """
 import struct
@@ -38,7 +39,26 @@ def level_size_gx(fmt, w, h):
     return W * H * bpp // 8
 
 
+def _pair(x, y):
+    """average two pixel rows/columns, colour weighted by alpha: a transparent texel (DXT1/CMPR store it black)
+    adds its transparency but not its colour, so cut-out edges don't darken in the smaller levels"""
+    wx, wy = x[..., 3:] / 255.0, y[..., 3:] / 255.0
+    s = wx + wy
+    rgb = np.where(s > 0, (x[..., :3] * wx + y[..., :3] * wy) / np.maximum(s, 1e-6), (x[..., :3] + y[..., :3]) / 2)
+    return np.concatenate([rgb, (x[..., 3:] + y[..., 3:]) / 2], -1)
+
+
 def downsample(img):
+    """next mip level: 2x2 box filter, colour weighted by alpha (see _pair)"""
+    h, w = img.shape[:2]
+    a = img.astype(np.float32)
+    if h > 1 and h % 2 == 0: a = _pair(a[0::2], a[1::2])
+    if w > 1 and w % 2 == 0: a = _pair(a[:, 0::2], a[:, 1::2])
+    return np.clip(a + 0.5, 0, 255).astype(np.uint8)
+
+
+def downsample_plain(img):
+    """the filter used before alpha weighting (kept to recognise levels it generated, see ddsmips.py)"""
     h, w = img.shape[:2]
     a = img.astype(np.float32)
     if h > 1: a = (a[0::2] + a[1::2]) / 2 if h % 2 == 0 else a

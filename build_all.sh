@@ -36,7 +36,10 @@ for a in "$IN"/*.bck; do
     break
   done
 done
-sc=$(f scene.bin); [ -n "$sc" ] && python3 "$T/scene2pmx.py" "$sc" "$OUT/scene" --models "$OUT"
+sc=$(f scene.bin)
+# flags at their scene.bin size (the game builds each flag's grid from its scale); before scene2pmx so placements link to them
+[ -n "$sc" ] && python3 "$T/flags2pmx.py" "$sc" "$OUT"
+[ -n "$sc" ] && python3 "$T/scene2pmx.py" "$sc" "$OUT/scene" --models "$OUT"
 [ -n "$sc" ] && python3 "$T/scene2morph.py" "$sc" "$OUT/scene" --models "$OUT"
 [ -n "$sc" ] && python3 "$T/sun2pmx.py" "$sc" "$OUT" ${SUN_TEXTURE:+--texture "$SUN_TEXTURE"}
 # MMD project with every placed model; set PMM_ROOT to the Windows folder of the package for absolute paths
