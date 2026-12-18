@@ -223,9 +223,13 @@ def build(scene_path, pkg, out_pmm, root=None, scale=0.125, stage=True, with_rig
         # SunModel billboard: its "sun" bone already rests at the scene position; drawn right
         # after the sky so the stage occludes it
         inst_sun = info('sun/sun.pmx')
-        instances.insert(1 if instances and instances[0]['name'] == 'sky' else 0,
-                         dict(name='sun', name_en='SunModel', path=model_path('sun/sun.pmx'), info=inst_sun,
-                              bone_pose={}, draw_order=0, scale=(1, 1, 1)))
+        at = 1 if instances and instances[0]['name'] == 'sky' else 0
+        instances.insert(at, dict(name='sun', name_en='SunModel', path=model_path('sun/sun.pmx'), info=inst_sun,
+                                  bone_pose={}, draw_order=0, scale=(1, 1, 1)))
+        # the game's sun model (sun2pmx --sun-dir) is drawn with the sky, behind the stage
+        if os.path.exists(os.path.join(pkg, 'sun/sun_model/sun_model.pmx')):
+            instances.insert(at + 1, dict(name='sun model', name_en='TSunModel', path=model_path('sun/sun_model/sun_model.pmx'),
+                                          info=info('sun/sun_model/sun_model.pmx'), bone_pose={}, draw_order=0, scale=(1, 1, 1)))
         for k, inst in enumerate(instances):
             inst['draw_order'] = k
     if with_rig and os.path.exists(os.path.join(pkg, 'scene/scene.pmx')):
@@ -238,6 +242,13 @@ def build(scene_path, pkg, out_pmm, root=None, scale=0.125, stage=True, with_rig
             skipped += 1; continue
         add(r['converted_model'], r['desc'] or r['type'], r['type'], r['pos'], r['rot'],
             (1, 1, 1) if scene2pmx.scale_in_model(r) else r['scale'])      # sized flags: scale is in the model
+    # the game's lens glow and lens flare draw over the finished picture: last
+    if stage:
+        for rel, nm, en in (('sun/sun_glow/sun_glow.pmx', 'sun glow', 'TLensGlow'),
+                            ('sun/sun_lensfx/sun_lensfx.pmx', 'lens flare', 'TLensFlare')):
+            if os.path.exists(os.path.join(pkg, rel)) and len(instances) < max_models:
+                instances.append(dict(name=nm, name_en=en, path=model_path(rel), info=info(rel), bone_pose={},
+                                      draw_order=len(instances), scale=(1, 1, 1)))
     # light from the game's object sun (scene.bin), MMD light direction points from the light
     sun = np.array([200000.0, 500000.0, -200000.0]); direction = -sun / np.linalg.norm(sun)
     light = dict(color=(154 / 255,) * 3, direction=tuple(direction))

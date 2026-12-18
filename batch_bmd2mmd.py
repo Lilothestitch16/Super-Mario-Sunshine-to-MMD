@@ -1,4 +1,14 @@
-"""batch_bmd2mmd: convert every .bmd in a folder (recursively) to PMX with bmd2mmd.
+"""batch_bmd2mmd: convert a game folder (recursively) with every tool of the package, in this order:
+
+  [n/N]     every .bmd -> PMX (bmd2mmd), with its .bmt, .btk (UV morphs + VMD) and .brk (TEV colour animation)
+  [anim]    every .bck -> VMD, and every .btk that isn't a model's own -> UV-morph PMX + VMD (batch_anim2vmd / bck2vmd)
+  [bti]     every .bti -> <outdir>/bti/*.dds (bti2png); flag*.bti and wave.bti also as PMX in bti_pmx/ (bti2pmx)
+  [jpa]     every .jpa -> <outdir>/effects/<name>/ particle PMX + .fx, and baked PMX + bone VMD + morph/UV VMD (jpa2pmx)
+  [ddsmips] DDS files left in <outdir> by older versions get their generated mip levels rebuilt
+  per scene.bin: [flags] flags2pmx, [sun] sun2pmx, [scene] scene2morph/scene2pmx, [pmm] scene2pmm (read back: check_pmm)
+  [validate] with --validate: every generated shader compiled with glslang (validate_fx, validate_simple_fx)
+Each step has a --no-... switch; library modules (j3d, gxtex, dds, jpa, jpa_bake, btk_morph, j3danim, sms_scene) are used
+by these.  Details of the model step:
 After the models, ddsmips checks every DDS in <outdir> (--no-ddsmips skips it): textures written by an earlier
 version (plain box filter: dark outlines at cut-out edges in the smaller mip levels) get their generated levels
 rebuilt alpha-weighted, keeping the game's levels byte for byte; textures converted in this run are already right.
@@ -6,8 +16,11 @@ rebuilt alpha-weighted, keeping the game's levels byte for byte; textures conver
 A scene.bin found there (or in a folder above it, or given with --scene) is converted too, after the models:
   flags2pmx  the scene's flags at their scene.bin size -> <outdir>/bti_pmx/<flag>_<y>x<z>/ (textures: the flag .bti
              files found under the input folder, e.g. scene/mapObj/, or flags already in <outdir>/bti_pmx/)
-  sun2pmx    the SunModel as a billboard -> <outdir>/sun/ (size from its scale; exact with sun/model.bmd when the
-             input folder has one, --sun-texture for the sprite art)
+The game's sun models among the inputs (sun/model.bmd, glow.bmd, sun_lensfx.bmd) get a "SunModelScale" morph: the
+whole model x the SunModel's scene.bin scale x 0.4 (30 -> 12) at weight 1 (--no-sun-scale-morph: none).
+  sun2pmx    the SunModel -> <outdir>/sun/; when the input folder has the game's sun folder (sun/model.bmd, glow.bmd,
+             sun_lensfx.bmd + their .btk/.brk), the real sun, lens glow and lens flare -> <outdir>/sun/sun_model,
+             sun_glow, sun_lensfx, placed by the game's own code on MMD's camera
   scene2morph  PMX with Translation/Rotation/Scale morphs + VMD, linked to the converted models and flags
 
 usage: python batch_bmd2mmd.py <input folder or .bmd> <outdir> [--scale 0.125] [--tex dds|png]
@@ -21,9 +34,57 @@ conversion the written .pmx is read back and compared with normals re-derived fr
 Geometry that has no normals in the .bmd gets generated smooth normals and is counted
 separately: the game stores nothing to be exact to there.
 """
-import argparse, contextlib, io, os, struct, sys, traceback
+import argparse, contextlib, io, os, re, struct, sys, traceback
 import numpy as np
-import bmd2mmd, j3d, scene2morph, flags2pmx, sun2pmx, ddsmips
+import subprocess, shutil as _shutil
+import bmd2mmd, j3d, scene2morph, flags2pmx, sun2pmx, ddsmips, jpa2pmx, bti2pmx, scene2pmm, check_pmm
+import batch_anim2vmd
+
+TOOLS = os.path.dirname(os.path.abspath(__file__))
+
+
+def find_ext(src, ext):
+    """files with extension ext below src (or src itself), sorted, as (path, folder relative to src)"""
+    if os.path.isfile(src):
+        return [(src, '')] if src.lower().endswith(ext) else []
+    out = []
+    for root, dirs, files in os.walk(src):
+        dirs.sort()
+        rel = os.path.relpath(root, src)
+        out += [(os.path.join(root, f), '' if rel == '.' else rel) for f in sorted(files) if f.lower().endswith(ext)]
+    return out
+
+
+def run_step(log, verbose, tag, label, fn, failed, mismatched):
+    """run fn() with its output captured; fn returns (status, bad). One line per step in the console and the log."""
+    buf = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(buf):
+            status, bad = fn(buf)
+        status = re.sub(r'^(ok|OK)\s+', '', status)          # tools that start their own status with "ok"
+        if bad:
+            mismatched.append(label); status = 'MISMATCH  ' + status
+        else:
+            status = 'ok  ' + status
+    except (Exception, SystemExit) as e:
+        failed.append(label); status = 'FAILED  %s: %s' % (type(e).__name__, e)
+        buf.write(traceback.format_exc())
+    line = '[%s] %s: %s' % (tag, label, status)
+    log.write('%s\n%s\n' % (line, buf.getvalue()))
+    if verbose:
+        say(buf.getvalue())
+    say(line)
+    return status
+
+
+def run_tool(script, args, buf):
+    """run one of the package's script-style tools (bti2png, validate_*) as a subprocess; its output goes to buf"""
+    r = subprocess.run([sys.executable, os.path.join(TOOLS, script)] + list(args), capture_output=True, text=True,
+                       encoding='utf-8', errors='replace')
+    buf.write(r.stdout + r.stderr)
+    if r.returncode != 0:
+        raise RuntimeError('%s exited with %d: %s' % (script, r.returncode, (r.stderr or r.stdout).strip()[-300:]))
+    return r.stdout
 
 # same per-model options as build_all.sh
 PRESETS = {'belldolpic': dict(kalpha_morphs=[0]), 'monumentshine': dict(kalpha_morphs=[0])}
@@ -164,21 +225,46 @@ def main():
     ap.add_argument('--no-sun', action='store_true', help='skip sun2pmx (the SunModel billboard)')
     ap.add_argument('--no-ddsmips', action='store_true',
                     help='skip the ddsmips pass over the DDS files in <outdir> (rebuilds old-filter mip levels)')
+    ap.add_argument('--no-sun-scale-morph', action='store_true',
+                    help='no SunModelScale morph on the converted sun models (sun/model.bmd, glow.bmd, sun_lensfx.bmd)')
     ap.add_argument('--sun-texture', metavar='FILE', help='sun sprite art for sun2pmx (.bti/.png/.dds)')
     ap.add_argument('--sun-model', metavar='MODEL.BMD',
                     help='the game\'s sun/model.bmd for the exact sun size (default: sun/model.bmd under the input, if any)')
     ap.add_argument('--btk-shader', action='store_true', help='bake .btk into the shaders instead of UV morphs + VMD')
     ap.add_argument('--btk-loops', type=int, default=1, help='times the .btk animation repeats in its VMD')
+    ap.add_argument('--no-anim', action='store_true', help='skip .bck/.btk animations (batch_anim2vmd)')
+    ap.add_argument('--anim-with-pmx', action='store_true', help='.bck: also write the matching PMX with scale morphs')
+    ap.add_argument('--no-bti', action='store_true', help='skip standalone .bti textures (bti2png, bti2pmx)')
+    ap.add_argument('--no-jpa', action='store_true', help='skip .jpa particle effects (jpa2pmx)')
+    ap.add_argument('--no-jpa-bake', action='store_true', help='.jpa: no baked PMX + VMDs, only the MME particle carrier')
+    ap.add_argument('--bake-frames', type=int, default=None, help='.jpa bake length (default: one cycle / 300 frames)')
+    ap.add_argument('--max-particles', type=int, default=1024)
+    ap.add_argument('--no-pmm', action='store_true', help='skip the MMD project (scene2pmm)')
+    ap.add_argument('--pmm-name', help='file name of the MMD project (default scene.pmm, next to scene/)')
+    ap.add_argument('--pmm-root', help='Windows folder of the output, for absolute model paths in the PMM')
+    ap.add_argument('--validate', action='store_true', help='compile every generated shader with glslangValidator')
     ap.add_argument('-v', '--verbose', action='store_true', help='show the full converter output')
     a = ap.parse_args()
 
     models = find_models(a.input)
     scenes = [] if a.no_scene else find_scene(a.input, a.scene)
-    if not models and not scenes:
-        sys.exit('no .bmd or scene.bin files found in %s' % a.input)
+    # the game's sun models (sun/model.bmd, glow.bmd, sun_lensfx.bmd) get the SunModelScale morph: the SunModel's
+    # scene.bin scale x 0.4 (TSunModel::load), like sun2pmx's placed copies
+    sun_scale, sun_parts = None, set()
+    if scenes and not a.no_sun_scale_morph:
+        sun_scale = tuple(np.array(sun2pmx.find_sun(scenes[0][0])[2], float) * sun2pmx.GAME_SCALE_FACTOR)
+        for path_, _ in models:
+            if os.path.abspath(path_) in sun_parts:
+                continue
+            found = sun2pmx.find_part_files(os.path.dirname(path_))
+            if 'sun_model' in found:                  # a folder holding the game's sun model
+                sun_parts |= {os.path.abspath(v[0]) for v in found.values()}
+    if not models and not scenes and not any(find_ext(a.input, e) for e in ('.jpa', '.bti', '.bck', '.btk')):
+        sys.exit('no .bmd, .bck, .btk, .bti, .jpa or scene.bin files found in %s' % a.input)
     os.makedirs(a.outdir, exist_ok=True)
     log_path = os.path.join(a.outdir, 'batch_log.txt')
     failed, mismatched = [], []
+    n_steps = 0
     with open(log_path, 'w', encoding='utf-8') as log:
         for i, (path, rel) in enumerate(models, 1):
             name = os.path.splitext(os.path.basename(path))[0]
@@ -186,12 +272,15 @@ def main():
             out = os.path.join(a.outdir, rel, name)
             buf = io.StringIO()
             try:
-                bmt, btk = companion(path, '.bmt'), companion(path, '.btk')
+                bmt, btk, brk = companion(path, '.bmt'), companion(path, '.btk'), companion(path, '.brk')
                 with contextlib.redirect_stdout(buf):
                     _, _, V = bmd2mmd.convert(
                         path, out, a.scale, name, bmt=bmt, btks=[btk] if btk else [], tex_format=a.tex,
+                        brks=[brk] if brk else [],
                         smooth_angle=a.smooth_angle, normalize_normals=False,
-                        btk_mode='shader' if a.btk_shader else 'uvmorph', btk_loops=a.btk_loops, **PRESETS.get(name.lower(), {}))
+                        btk_mode='shader' if a.btk_shader else 'uvmorph', btk_loops=a.btk_loops,
+                        model_scale_morphs=[dict(name='SunModelScale', name_en='SunModel scale x0.4', factors=sun_scale)]
+                        if os.path.abspath(path) in sun_parts else (), **PRESETS.get(name.lower(), {}))
                 # a fresh parse, so the check does not share state with the conversion
                 bmd = j3d.BMD(path)
                 game, generated, bad, worst = check_normals(bmd, V, os.path.join(out, name + '.pmx'), a.scale)
@@ -200,6 +289,8 @@ def main():
                 verdict = 'MISMATCH (%d vertices)' % bad if bad else (
                     'ok' if game else 'NO NORMALS IN THIS BMD (all normals generated)')
                 status = '%s  game normals %d, generated %d, max diff %.1e' % (verdict, game, generated, worst)
+                if os.path.abspath(path) in sun_parts:
+                    status += '  | morph SunModelScale x%s' % '/'.join('%g' % x for x in sun_scale)
                 btk_line = next((l.strip() for l in buf.getvalue().splitlines() if 'BTK ->' in l), None)
                 if btk_line:
                     status += '  | ' + btk_line
@@ -217,6 +308,58 @@ def main():
             if a.verbose:
                 say(buf.getvalue())
             say(line)
+        # ---- [anim] J3D animations (batch_anim2vmd): every .bck, and every .btk that isn't a model's own companion
+        if not a.no_anim:
+            found = batch_anim2vmd.scan(a.input)
+            idx = batch_anim2vmd.model_index(found['.bmd'])
+            used_btk = {os.path.abspath(companion(p_, '.btk')) for p_, _ in models if companion(p_, '.btk')}
+            anims = [(p_, r_, 'bck') for p_, r_ in found['.bck']] + \
+                    [(p_, r_, 'btk') for p_, r_ in found['.btk'] if os.path.abspath(p_) not in used_btk]
+            for path_, rel_, kind in anims:
+                def do(buf, path_=path_, rel_=rel_, kind=kind):
+                    ms = batch_anim2vmd.pick_models(path_, idx)
+                    if kind == 'bck':
+                        return batch_anim2vmd.convert_bck(path_, ms, a.outdir, rel_, a.scale, a.anim_with_pmx, buf), False
+                    st, bad = batch_anim2vmd.convert_btk(path_, ms, a.outdir, rel_, a.scale, a.btk_loops, 1e-4, buf)
+                    return st, bad
+                run_step(log, a.verbose, 'anim', os.path.join(rel_, os.path.basename(path_)), do, failed, mismatched)
+                n_steps += 1
+        # ---- [bti] standalone textures: DDS (bti2png) in <outdir>/bti; flags and wave also as PMX (bti2pmx), as build_all.sh
+        if not a.no_bti:
+            for path_, rel_ in find_ext(a.input, '.bti'):
+                stem = re.sub(r'^[0-9a-f]{8}-', '', os.path.splitext(os.path.basename(path_))[0])
+                def do(buf, path_=path_, stem=stem):
+                    tmp = os.path.join(a.outdir, '_bti_tmp'); os.makedirs(tmp, exist_ok=True)
+                    src = os.path.join(tmp, stem + '.bti'); _shutil.copy(path_, src)
+                    try:
+                        run_tool('bti2png.py', [src, '-o', os.path.join(a.outdir, 'bti')], buf)
+                        made = 'bti/%s.dds' % stem
+                        if stem.lower().startswith('flag'):
+                            bti2pmx.build(src, os.path.join(a.outdir, 'bti_pmx'), 'flag', None, 16, 6, True, 'auto', a.tex)
+                            made += ', bti_pmx/%s (flag)' % stem.lower()
+                        elif stem.lower() == 'wave':
+                            bti2pmx.build(src, os.path.join(a.outdir, 'bti_pmx'), 'plane', 200.0, 1, 6, True, 'auto', a.tex)
+                            made += ', bti_pmx/%s (plane)' % stem.lower()
+                    finally:
+                        _shutil.rmtree(tmp, ignore_errors=True)
+                    return made, False
+                run_step(log, a.verbose, 'bti', os.path.join(rel_, os.path.basename(path_)), do, failed, mismatched)
+                n_steps += 1
+        # ---- [jpa] particle effects (jpa2pmx): PMX + .fx, and with the bake PMX + bone VMD + morph/UV-morph VMD
+        if not a.no_jpa:
+            for path_, rel_ in find_ext(a.input, '.jpa'):
+                def do(buf, path_=path_):
+                    r_ = jpa2pmx.convert(path_, os.path.join(a.outdir, 'effects'), a.scale, a.max_particles,
+                                         not a.no_jpa_bake, a.bake_frames)
+                    d_, baked = r_ if isinstance(r_, tuple) else (r_, None)
+                    st = 'effects/%s' % os.path.basename(d_)
+                    if baked:
+                        st += '  | baked: %d particles, %d frames, %d morphs (%s scroll)' % (
+                            baked['particles'], baked['frames'], baked['morphs'],
+                            'per-particle' if baked.get('scroll_pp') else 'texture-wide' if baked.get('scroll') else 'no')
+                    return st, False
+                run_step(log, a.verbose, 'jpa', os.path.join(rel_, os.path.basename(path_)), do, failed, mismatched)
+                n_steps += 1
         # ddsmips: DDS files left in <outdir> by an earlier version (before the scene steps, which copy flag textures)
         if not a.no_ddsmips:
             buf = io.StringIO(); counts = {}
@@ -272,7 +415,9 @@ def main():
                                                      and os.path.basename(p_).lower() == 'model.bmd'), None)
                     with contextlib.redirect_stdout(buf):
                         sun2pmx.convert(path, pkg, a.sun_texture, a.scale, sun_model)
-                    status = 'ok  ' + next(l.strip() for l in buf.getvalue().splitlines() if 'disc radius' in l)
+                    parts = [l.split()[0] for l in buf.getvalue().splitlines() if '-> sun/' in l]
+                    status = 'ok  ' + (('game sun models: %s (from %s)' % (', '.join(parts), os.path.dirname(sun_model)))
+                                       if parts else next(l.strip() for l in buf.getvalue().splitlines() if 'disc radius' in l))
                 except (Exception, SystemExit) as e:
                     failed.append(os.path.join(rel, 'scene.bin sun'))
                     status = 'FAILED  %s: %s' % (type(e).__name__, e); buf.write(traceback.format_exc())
@@ -311,8 +456,45 @@ def main():
             if a.verbose:
                 say(buf.getvalue())
             say(line)
-    say('\n%d converted, %d failed, %d with normal problems. Log: %s' % (
-        len(models) + len(scenes) - len(failed), len(failed), len(set(mismatched)), log_path))
+        # ---- [pmm] MMD project (scene2pmm) for each scene.bin, read back with check_pmm
+        for path, rel in ([] if a.no_pmm else scenes):
+            pkg = os.path.join(a.outdir, rel)
+            pmm_path = os.path.join(pkg, a.pmm_name or 'scene.pmm')
+            def do(buf, path=path, pkg=pkg, pmm_path=pmm_path):
+                inst = scene2pmm.build(path, pkg, pmm_path, a.pmm_root, a.scale)
+                info = check_pmm.read(pmm_path)
+                exact = info['consumed'] == info['size']
+                return '%s: %d models, read back %s' % (os.path.relpath(pmm_path, a.outdir), len(inst),
+                                                       'exactly' if exact else 'with %d bytes left over' % (info['size'] - info['consumed'])), not exact
+            run_step(log, a.verbose, 'pmm', os.path.join(rel, 'scene.bin'), do, failed, mismatched)
+            n_steps += 1
+        # ---- [validate] compile every generated shader with glslang (validate_fx / validate_simple_fx)
+        if a.validate:
+            if not _shutil.which('glslangValidator'):
+                say('[validate] skipped: glslangValidator is not installed')
+            else:
+                model_dirs = sorted({os.path.dirname(os.path.dirname(os.path.join(r, f))) for r, _, fs in os.walk(a.outdir)
+                                     for f in fs if f.endswith('_billboard.fxsub')})
+                simple = [os.path.join(r, f) for r, _, fs in os.walk(a.outdir) for f in sorted(fs)
+                          if f.endswith('.fx') and not os.path.exists(os.path.join(r, 'fx'))
+                          and os.path.basename(r) != 'fx']
+                for md in model_dirs:
+                    def do(buf, md=md):
+                        out = run_tool('validate_fx.py', [md], buf)
+                        m = re.search(r'compiled OK: (\d+) failed: (\d+)', out)
+                        if not m:
+                            return 'no compile summary from validate_fx', True
+                        return '%s shader entry points compiled, %s failed' % m.groups(), m.group(2) != '0'
+                    run_step(log, a.verbose, 'validate', os.path.relpath(md, a.outdir), do, failed, mismatched)
+                if simple:
+                    def do(buf):
+                        out = run_tool('validate_simple_fx.py', simple, buf)
+                        bad = [l for l in out.splitlines() if 'FAIL' in l]
+                        return '%d standalone effects (flags, sun, particles...): %s' % (
+                            len(simple), '%d failed' % len(bad) if bad else 'all compiled'), bool(bad)
+                    run_step(log, a.verbose, 'validate', 'standalone .fx', do, failed, mismatched)
+    say('\n%d converted, %d failed, %d with problems. Log: %s' % (
+        len(models) + len(scenes) + n_steps - len(failed), len(failed), len(set(mismatched)), log_path))
     sys.exit(1 if failed or mismatched else 0)
 
 

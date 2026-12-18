@@ -23,7 +23,7 @@ for b in wave flagmonte flagredsun flagwhite; do
   else python3 "$T/bti2pmx.py" /tmp/bti_build/$b.bti -o "$OUT/bti_pmx"; fi
 done
 for e in democannon_a democannon_b democannon_c democannon_d democannon_e ms_pinna_funsui; do
-  src=$(f "$e.jpa"); [ -n "$src" ] && python3 "$T/jpa2pmx.py" "$src" -o "$OUT/effects"
+  src=$(f "$e.jpa"); [ -n "$src" ] && python3 "$T/jpa2pmx.py" "$src" -o "$OUT/effects" --bake
 done
 # joint animations: converted only when the matching model is present (bck2vmd checks the skeleton)
 for a in "$IN"/*.bck; do
@@ -41,6 +41,8 @@ sc=$(f scene.bin)
 [ -n "$sc" ] && python3 "$T/flags2pmx.py" "$sc" "$OUT"
 [ -n "$sc" ] && python3 "$T/scene2pmx.py" "$sc" "$OUT/scene" --models "$OUT"
 [ -n "$sc" ] && python3 "$T/scene2morph.py" "$sc" "$OUT/scene" --models "$OUT"
-[ -n "$sc" ] && python3 "$T/sun2pmx.py" "$sc" "$OUT" ${SUN_TEXTURE:+--texture "$SUN_TEXTURE"}
+# the game's sun models (model.bmd/.btk, glow.bmd/.btk/.brk, sun_lensfx.bmd): SUN_DIR, else a folder of them next to the inputs
+SUN_DIR=${SUN_DIR:-$( [ -n "$(f sun_lensfx.bmd)" ] && dirname "$(f sun_lensfx.bmd)" )}
+[ -n "$sc" ] && python3 "$T/sun2pmx.py" "$sc" "$OUT" ${SUN_TEXTURE:+--texture "$SUN_TEXTURE"} ${SUN_DIR:+--sun-dir "$SUN_DIR"}
 # MMD project with every placed model; set PMM_ROOT to the Windows folder of the package for absolute paths
 [ -n "$sc" ] && python3 "$T/scene2pmm.py" "$sc" "$OUT" "$OUT/delfino_plaza.pmm" ${PMM_ROOT:+--root "$PMM_ROOT"}

@@ -5,10 +5,25 @@ SunModel placement, always 250000 game units from the camera, scaled by the plac
 (TSunModel::load: mScaling *= 0.4f; Delfino Plaza: 30 -> 12).  SunMgr adds a lens flare.
 The SunModel *position* only gives the direction; its *scale* gives the size, which this tool turns into the
 disc's angular radius:
-  * with --sun-model model.bmd: atan(model radius x scale x 0.4 / 250000), exact;
-  * without it: from the game's sun-visibility ring, radius 0.014 x scale x 0.4 in screen coordinates
+  * from the game's sun-visibility ring, radius 0.014 x scale x 0.4 in screen coordinates
     (TSunModel::calcDispRatioAndScreenPos_), at the default gameplay field of view (50 deg, --fovy):
     atan(0.014 x 12 x tan(25 deg)) = 4.48 deg for scale 30.
+With the game's sun folder (--sun-dir, or the folder of --sun-model) it also converts the real sun models, each
+placed by the game's own code (doldecomp/sms) on MMD's camera, billboards and animations included:
+  sun/sun_model/   model.bmd + model.btk   TSunModel: in the world, 250000 game units from the camera toward the
+                   SunModel, scaled 0.4 x its scene scale; tevColor[0].a of material 1 = EaseOut(50, 255, visibility)
+  sun/sun_glow/    glow.bmd + glow.btk + glow.brk   TLensGlow: drawn flat on the screen at the sun's screen position,
+                   0.02 screen pixels (of 448) per model unit (sunset: 0.02..0.03 by visibility); tevColor[0].a =
+                   EaseOut(0, 255, (visible points - 2) / 15); hidden when the sun is more than 1.5 screens off-centre
+  sun/sun_lensfx/  sun_lensfx.bmd   TLensFlare: at the sun, scaled (60, 60, 80), its Z axis pointing at the point
+                   on the near plane (10 units) mirrored through the screen centre x 30000, so its 11 billboarded
+                   elements line up across the screen; tevColor[0].a = EaseOut(75 x visibility, 255, visibility),
+                   0 beyond 1.75 screens, hidden beyond 3
+All three follow sun.pmx's "sun" bone (load sun.pmx too; without it they use the scene position) and share the
+Distance slider's meaning: the game's 250000 units are drawn at that MMD distance, every size scaled with it, so the
+sun looks the same as in the game.  The game counts how many of 17 points around the sun are not covered by
+geometry; MMD effects can't read that, so a "Visibility" slider (1 = in the open) stands in for it, and the game's
+frame-to-frame easing of the fades is left out.  With the real models, sun.pmx's generated disc is off by default.
 This makes:
   * a PMX with one quad and two bones: センター and "sun" (rest position = SunModel
     position, Z mirrored, x0.125).  Move the "sun" bone to move the sun.
@@ -18,8 +33,9 @@ This makes:
 The sprite is a generated disc + glow; pass --texture sun.bti (or .png/.dds) to use real art.
 
 usage: sun2pmx.py scene.bin outdir [--texture FILE] [--scale 0.125] [--sun-model model.bmd] [--fovy 50]
+                  [--sun-dir DIR] [--sunset]
 """
-import os, struct, argparse, shutil, math
+import os, re, struct, argparse, shutil, math
 import numpy as np
 import sms_scene
 from bmd2mmd import write_pmx, write_emd
@@ -56,6 +72,7 @@ float GlowScale < string UIName = "Glow size"; string UIWidget = "Slider"; float
 float3 SunColor < string UIName = "Sun colour"; string UIWidget = "Color"; > = float3(1.0, 0.97, 0.85);
 float3 GlowColor < string UIName = "Glow colour"; string UIWidget = "Color"; > = float3(1.0, 0.85, 0.55);
 float Intensity < string UIName = "Intensity"; string UIWidget = "Slider"; float UIMin = 0; float UIMax = 3; > = 1.0;
+float GeneratedDisc < string UIName = "Generated disc (0 = off)"; string UIWidget = "Slider"; float UIMin = 0; float UIMax = 1; > = %(gen)g;
 
 #if %(has_tex)d
 texture2D SunTex < string ResourceName = "tex/%(tex)s"; >;
@@ -92,7 +109,7 @@ float4 PS(VS_OUT In) : COLOR0
     float3 rgb = SunColor * disc + GlowColor * glow * (1 - disc);
     float4 col = float4(rgb * Intensity, saturate(disc + glow));
 #endif
-    col.a *= MatDiffuse.a;
+    col.a *= MatDiffuse.a * GeneratedDisc;     // off by default when sun2pmx converted the game's sun models
     clip(col.a - 0.002);
     return col;
 }
@@ -125,9 +142,159 @@ def model_radius(bmd_path):
     return float(np.linalg.norm(v[sorted(used)], axis=1).max())
 
 
-def convert(scene_path, outdir, texture=None, scale=0.125, sun_model=None, fovy=GAME_FOVY):
+# ---- the game's sun models (see the module docstring)
+PART_FILES = {'sun_model': ('model.bmd', ['model.btk'], []),
+              'sun_glow': ('glow.bmd', ['glow.btk'], ['glow.brk']),
+              'sun_lensfx': ('sun_lensfx.bmd', [], [])}
+
+ANCHOR_COMMON = r'''// sun2pmx: this part follows sun.pmx's "sun" bone (scene position %(pos)s if sun.pmx isn't loaded)
+float4x4 SMS_SunCtl   : CONTROLOBJECT < string name = "sun.pmx"; string item = "sun"; >;
+bool     SMS_SunCtlOn : CONTROLOBJECT < string name = "sun.pmx"; >;
+float4x4 SMS_Proj     : PROJECTION;
+static const float3 SMS_SUN_SCENE = %(pos)s;
+static const float  SMS_UNIT = %(unit)s;          // MMD units per game unit of the converted model
+float SunDistance   < string UIName = "Distance (game 250000)"; string UIWidget = "Slider"; float UIMin = 100; float UIMax = 30000; > = %(dist)s;
+float SunVisibility < string UIName = "Visibility (1 = open)";  string UIWidget = "Slider"; float UIMin = 0; float UIMax = 1; > = 1.0;
+float3 SMS_SunDir()   { return normalize((SMS_SunCtlOn ? SMS_SunCtl[3].xyz : SMS_SUN_SCENE) - CameraPosition); }
+float3 SMS_SunPos()   { return CameraPosition + SMS_SunDir() * SunDistance; }
+float  SMS_GameScale(){ return SunDistance / 250000.0; }   // MMD units per game unit around the camera
+float2 SMS_ScreenPos(float3 p)                              // NDC, y up (the game's unkF8[0])
+{
+    float4 v = mul(float4(p, 1), ViewMatrix); float4 c = mul(v, SMS_Proj);
+    return c.xy / max(abs(c.w), 1e-6) * sign(c.w);
+}
+float  SMS_EaseOut(float a, float b, float t) { return (a - b) * t * t + 2.0 * (b - a) * t + a; }   // CLBEaseOutInbetween
+float  SMS_Visible17() { return floor(saturate(SunVisibility) * 17.0 + 0.5); }                       // unk191
+// morph "SunModelScale" scales this model by the SunModel's scale x 0.4 (%(mscl)s) for plain MMD; this effect places
+// and sizes it itself, so it takes the morph back out first (the picture is the same at any morph weight)
+float SMS_SunScaleW : CONTROLOBJECT < string name = "(self)"; string item = "SunModelScale"; >;
+static const float3 SMS_MORPH_SCL = %(mscl)s;
+#define SMS_PRE_ANCHOR(p) (p).xyz /= (1.0 + (SMS_MORPH_SCL - 1.0) * SMS_SunScaleW)
+#define SMS_RIGHT float3(ViewMatrix._11, ViewMatrix._21, ViewMatrix._31)
+#define SMS_UP    float3(ViewMatrix._12, ViewMatrix._22, ViewMatrix._32)
+#define SMS_FWD   float3(ViewMatrix._13, ViewMatrix._23, ViewMatrix._33)
+'''
+
+ANCHOR = {
+'sun_model': r'''// TSunModel::perform: model at camera + 250000 * dir, rotation %(rot)s, scale %(scl)s (scene scale x 0.4)
+static const float3x3 SMS_SUN_ROT = %(rotm)s;   // MMD space, row vectors
+static const float3   SMS_SUN_SCL = %(scl)s;
+void SMS_AnchorApply(inout float4 pos, inout float3 nrm, float3 origin, float4 rest)
+{
+    float3 c = SMS_SunPos();
+    float2 s = SMS_ScreenPos(c);
+    if (any(abs(s) > 3.0)) { pos.xyz = c; return; }                 // unk1A8: not drawn beyond 3 screens
+    float k = SMS_GameScale() / SMS_UNIT;
+    pos.xyz = c + mul(pos.xyz * SMS_SUN_SCL, SMS_SUN_ROT) * k;
+    nrm = mul(nrm, SMS_SUN_ROT);
+}
+#define SMS_ANCHOR(p, n, o, r) SMS_AnchorApply(p, n, o, r)
+// tevColor[0].a: material 0 = Linear(255, 255, v) = 255, material 1 = EaseOut(50, 255, v), v = visible / 17
+#define SMS_TEVREG0_ALPHA(mi) ((mi) == 1 ? SMS_EaseOut(50.0, 255.0, SMS_Visible17() / 17.0) : 255.0)
+''',
+'sun_glow': r'''// TLensGlow::perform: drawn on the screen (2D) at the sun's screen position, scale %(glow0)s..%(glow1)s
+// screen pixels per model unit (render height 448) by visibility; model X/Y = screen right/up.
+void SMS_AnchorApply(inout float4 pos, inout float3 nrm, float3 origin, float4 rest)
+{
+    float3 c = SMS_SunPos();
+    float2 s = SMS_ScreenPos(c);
+    if (any(abs(s) > 1.5)) { pos.xyz = c; return; }                 // unk94: hidden beyond 1.5 screens
+    float px = lerp(%(glow0)s, %(glow1)s, SMS_Visible17() / 17.0);    // unk60 = lerp(unk6C, unk68) * 0.002
+    float d = dot(c - CameraPosition, SMS_FWD);                       // view depth of the sun
+    float w = px / 224.0 * d / SMS_Proj._22 / SMS_UNIT;               // one model unit -> MMD units at that depth
+    pos.xyz = c + (rest.x * SMS_RIGHT + rest.y * SMS_UP) * w;
+    nrm = -SMS_FWD;
+}
+#define SMS_ANCHOR(p, n, o, r) SMS_AnchorApply(p, n, o, r)
+// tevColor[0].a = unk48: 0 up to 2 visible points, then EaseOut(0, 255, (visible - 2) / 15)
+#define SMS_TEVREG0_ALPHA(mi) (SMS_Visible17() <= 2.0 ? 0.0 : SMS_EaseOut(0.0, 255.0, (SMS_Visible17() - 2.0) / 15.0))
+''',
+'sun_lensfx': r'''// TLensFlare::perform: at the sun, scale (60, 60, 80); Z axis toward the near-plane point (near 10) at
+// -30000 x the sun's screen position, so the billboarded elements (on the Z axis) line up across the screen.
+static const float SMS_NEAR = 10.0;
+void SMS_AnchorApply(inout float4 pos, inout float3 nrm, float3 origin, float4 rest)
+{
+    float3 c = SMS_SunPos();
+    float2 s = SMS_ScreenPos(c);
+    if (any(abs(s) > 3.0)) { pos.xyz = c; return; }                 // unk40: not drawn beyond 3 screens
+    float g = SMS_GameScale();
+    float nearS = SMS_NEAR * g;
+    float halfH = nearS / SMS_Proj._22, halfW = nearS / SMS_Proj._11;  // near-plane half size (CLBCalcNearNinePos)
+    float3 lens = CameraPosition + SMS_FWD * nearS - SMS_RIGHT * (30000.0 * s.x * halfW) - SMS_UP * (30000.0 * s.y * halfH);
+    float3 Z = normalize(lens - c);
+    float zg = -origin.z / SMS_UNIT;                                  // element's joint Z (game units, PMX mirrors Z)
+    pos.xyz = c + Z * (80.0 * zg * g) + (pos.xyz - origin) / SMS_UNIT * (60.0 * g);
+}
+#define SMS_ANCHOR(p, n, o, r) SMS_AnchorApply(p, n, o, r)
+// tevColor[0].a = unk24: EaseOut(75 x (1 - hidden), 255, v) on screen (within 1.75), else 0
+float SMS_FlareAlpha()
+{
+    float2 s = SMS_ScreenPos(SMS_SunPos());
+    float v = SMS_Visible17() / 17.0;
+    return any(abs(s) > 1.75) ? 0.0 : SMS_EaseOut(75.0 * v, 255.0, v);
+}
+#define SMS_TEVREG0_ALPHA(mi) SMS_FlareAlpha()
+''',
+}
+
+
+def find_part_files(sun_dir):
+    """{part: (bmd, [btk], [brk])} for the game files present in sun_dir (case-insensitive, sub folders too)"""
+    found = {}
+    for root, dirs, files in os.walk(sun_dir):
+        dirs.sort()
+        for f in files:
+            key = re.sub(r'^[0-9a-f]{8}-', '', f.lower())      # "<upload hash>-glow.bmd" counts as glow.bmd
+            found.setdefault(key, os.path.join(root, f))
+    out = {}
+    for part, (bmd, btks, brks) in PART_FILES.items():
+        if bmd in found:
+            out[part] = (found[bmd], [found[x] for x in btks if x in found], [found[x] for x in brks if x in found])
+    return out
+
+
+def hlsl_v(v):
+    return 'float3(%s)' % ', '.join('%.6g' % x for x in v)
+
+
+def convert_parts(sun_dir, d, sun_mmd, rot, scl, scale=0.125, dist=9000.0, sunset=False):
+    """convert the game's sun models in sun_dir into d/<part>/ with their placement code. Returns the parts made."""
+    import bmd2mmd, contextlib, io, scene2pmx
+    parts = find_part_files(sun_dir)
+    S = np.diag([1.0, 1.0, -1.0])
+    Rm = S @ scene2pmx.rot_matrix(rot) @ S                     # column-vector rotation in MMD space
+    game_scl = np.array(scl, float) * GAME_SCALE_FACTOR                 # what TSunModel draws: scene scale x 0.4
+    common = ANCHOR_COMMON % dict(pos=hlsl_v(sun_mmd), unit='%.6g' % scale, dist='%g' % dist, mscl=hlsl_v(game_scl))
+    vals = dict(rot=tuple(rot), scl=hlsl_v(np.array(scl) * GAME_SCALE_FACTOR),
+                rotm='{ %s }' % ', '.join(hlsl_v(r) for r in Rm.T),            # row-vector form: v' = mul(v, R^T)
+                glow0='%.4g' % (10 * 0.002), glow1='%.4g' % ((15 if sunset else 10) * 0.002))
+    made = {}
+    for part, (bmd, btks, brks) in sorted(parts.items()):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            bmd2mmd.convert(bmd, os.path.join(d, part), scale, part, btks=btks, brks=brks, sky=True,
+                            btk_mode='shader', anchor=common + ANCHOR[part] % vals,
+                            model_scale_morphs=[dict(name='SunModelScale', name_en='SunModel scale x0.4',
+                                                     factors=tuple(game_scl))])
+        bb = [l.strip() for l in buf.getvalue().splitlines() if l.strip().startswith('billboard ')]
+        made[part] = dict(bmd=bmd, btks=btks, brks=brks, billboards=len(bb), log=buf.getvalue())
+        print('  %-10s %s%s -> sun/%s/%s.pmx (%d billboarded bones, morph SunModelScale x%s)' % (
+            part, os.path.basename(bmd), ''.join(' + ' + os.path.basename(x) for x in btks + brks), part, part, len(bb),
+            '/'.join('%g' % x for x in game_scl)))
+    missing = [PART_FILES[p][0] for p in PART_FILES if p not in parts]
+    if missing:
+        print('  not in %s: %s' % (sun_dir, ', '.join(missing)))
+    return made
+
+
+def convert(scene_path, outdir, texture=None, scale=0.125, sun_model=None, fovy=GAME_FOVY, sun_dir=None, sunset=False):
     pos, rot, scl = find_sun(scene_path)
-    radius, how = sun_radius_deg(scl[1], model_radius(sun_model) if sun_model else None, fovy)
+    if sun_dir is None and sun_model and find_part_files(os.path.dirname(os.path.abspath(sun_model))):
+        sun_dir = os.path.dirname(os.path.abspath(sun_model))        # model.bmd's folder holds the other parts
+    if sun_model is None and sun_dir:
+        sun_model = find_part_files(sun_dir).get('sun_model', (None,))[0]
+    # the generated disc's size: the visibility ring (model.bmd's own radius is its large halo quad, ~25700 units)
+    radius, how = sun_radius_deg(scl[1], None, fovy)
     d = os.path.join(outdir, 'sun'); os.makedirs(os.path.join(d, 'tex'), exist_ok=True)
     tex = None
     if texture:
@@ -153,11 +320,16 @@ def convert(scene_path, outdir, texture=None, scale=0.125, sun_model=None, fovy=
     write_pmx(os.path.join(d, 'sun.pmx'), model)
     open(os.path.join(d, 'sun.fx'), 'w', encoding='utf-8').write(FX % dict(
         src=os.path.basename(scene_path), gpos=tuple(round(x, 1) for x in pos), gscale=tuple(round(x, 2) for x in scl),
-        has_tex=1 if tex else 0, tex=tex or '', radius=radius, how=how))
+        has_tex=1 if tex else 0, tex=tex or '', radius=radius, how=how,
+        gen=0 if sun_dir and find_part_files(sun_dir) else 1))
     write_emd(os.path.join(d, 'sun.emd'), 'sun.fx')
     print('SunModel at game %s (scale %s) -> %s  [%s]' % (tuple(round(x) for x in pos), tuple(scl),
           os.path.join(d, 'sun.pmx'), 'texture ' + tex if tex else 'generated disc + glow'))
     print('  disc radius %.2f deg from scale %g x %g = %g (%s)' % (radius, scl[1], GAME_SCALE_FACTOR, scl[1] * GAME_SCALE_FACTOR, how))
+    if sun_dir:
+        made = convert_parts(sun_dir, d, sun_mmd, rot, scl, scale, sunset=sunset)
+        if made:
+            print('  generated disc in sun.fx off by default (the game\'s models are drawn instead)')
     return d
 
 
@@ -165,8 +337,11 @@ if __name__ == '__main__':
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('scene'); ap.add_argument('outdir')
     ap.add_argument('--texture'); ap.add_argument('--scale', type=float, default=0.125)
-    ap.add_argument('--sun-model', help='the game\'s /scene/sun/model.bmd: exact disc size from its radius x scale x 0.4')
+    ap.add_argument('--sun-model', help='the game\'s sun/model.bmd; its folder is used as --sun-dir')
     ap.add_argument('--fovy', type=float, default=GAME_FOVY,
                     help='field of view for the size estimate without --sun-model (default %(default)s, the game\'s)')
+    ap.add_argument('--sun-dir', help='the game\'s sun folder: model.bmd/.btk, glow.bmd/.btk/.brk, sun_lensfx.bmd '
+                                      '(default: the folder of --sun-model)')
+    ap.add_argument('--sunset', action='store_true', help='glow sizes of the sunset sun (TLensGlow: 10..15 instead of 10)')
     a = ap.parse_args()
-    convert(a.scene, a.outdir, a.texture, a.scale, a.sun_model, a.fovy)
+    convert(a.scene, a.outdir, a.texture, a.scale, a.sun_model, a.fovy, a.sun_dir, a.sunset)

@@ -9,8 +9,9 @@ evaluated once per MMD frame (30 game frames per second, MMD frame 0 = effect fr
                           collapsed at the bone and get their size from morphs, so a dead particle is simply size 0
   <name>_baked.vmd        bone keys: every particle's position (and, for stretched shapes, its direction)
   <name>_baked_morph.vmd  morph keys: per-particle size (p###_size, or p###_sx/_sy when X and Y scale differently),
-                          per-particle fade (p###_fade, material morph: alpha x (1 - weight)) and the texture scroll
-                          UV morphs uv_scroll_u / uv_scroll_v
+                          per-particle fade (p###_fade, material morph: alpha x (1 - weight)) and the texture scroll:
+                          UV morphs p###_su / p###_sv per particle by its age (as the game), or one texture-wide pair
+                          uv_scroll_u / uv_scroll_v by timeline frame when that would pass MMD's 255 morphs
 
 Load the PMX, then both VMDs onto it.  With MME the .emd still applies <name>.fx, which draws the camera-facing
 particles itself (one quad per particle) and ignores the bones and morphs; leave its Start frame/Speed at 0/1 and it
@@ -48,6 +49,23 @@ def _timing(p, tin, tout, vin, vbase, vout):
                     np.where(p > tout, vbase + (vout - vbase) * ((p - tout) / max(1 - tout, 1e-4)), vbase))
 
 
+def key_value(keys, loop, t):
+    """KFA1 Hermite keys [(frame, value, tanIn, tanOut)] at emitter time(s) t, like the shader's Key_ functions"""
+    t = np.asarray(t, float)
+    T = keys[-1][0]
+    if loop and T > 0:
+        t = np.fmod(np.maximum(t, 0), T)
+    out = np.full(t.shape, keys[-1][1])
+    out = np.where(t <= keys[0][0], keys[0][1], out)
+    done = t <= keys[0][0]
+    for a, c in zip(keys, keys[1:]):
+        dt = c[0] - a[0]; u = (t - a[0]) / dt; u2 = u * u; u3 = u2 * u
+        v = (2 * u3 - 3 * u2 + 1) * a[1] + (-2 * u3 + 3 * u2) * c[1] + ((u3 - 2 * u2 + u) * a[3] + (u3 - u2) * c[2]) * dt
+        sel = ~done & (t <= c[0])
+        out = np.where(sel, v, out); done |= sel
+    return out
+
+
 def simulate(P, rnd, frame):
     """The jpa2pmx vertex shader at MMD frame `frame` (Start frame 0, Speed 1, Size 1) for every particle.
     Returns dict alive, center (MMD units, emitter space), vel (emitter space), half (half sizes x/y), alpha,
@@ -59,24 +77,28 @@ def simulate(P, rnd, frame):
         fr = math.fmod(max(fr, 0.0), P['loop_len'])
     pf = P['per_frame']
     spawn = P['start'] + (np.floor(i / pf) if pf >= 1 else i / max(pf, 1e-4))
-    life = P['life'] * (1 - P['life_rndm'] * r0[:, 0])
     age = fr - spawn
     if P['continuous']:
         period = n / max(pf, 1e-4)
         age = np.where(fr >= spawn, np.fmod(fr - spawn, period), -1.0)
+    # KFA1 emitter keys: read at each particle's spawn on the emitter clock (as the shader does)
+    t_emit = fr - age
+    K = {k: (key_value(P['keys'][k][0], P['keys'][k][1], t_emit) if k in P.get('keys', {}) else P[k])
+         for k in ('vsize', 'vsweep', 'vminrad', 'life', 'omni', 'axis', 'vdir', 'spread')}
+    life = K['life'] * (1 - P['life_rndm'] * r0[:, 0])
     alive = (age >= 0) & (age < life)
     agec = np.clip(age, 0, None)
     p = agec / np.maximum(life, 1e-6)
 
     # emitter volume
     odir = _rand_dir(r0[:, 1], r0[:, 2])
-    rad = P['vsize'] * (P['vminrad'] + (1 - P['vminrad']) * r0[:, 3])
-    ang = ((np.fmod(i, P['divn']) / P['divn']) if P['fixed_interval'] else r0[:, 1]) * 6.2831853 * P['vsweep']
-    V = P['volume']; vs = P['vsize']; zero = np.zeros(n)
-    if V == 0: pos = (r1[:, :3] - 0.5) * vs
+    rad = K['vsize'] * (K['vminrad'] + (1 - K['vminrad']) * r0[:, 3])
+    ang = ((np.fmod(i, P['divn']) / P['divn']) if P['fixed_interval'] else r0[:, 1]) * 6.2831853 * K['vsweep']
+    V = P['volume']; vs = K['vsize'] * np.ones(n); zero = np.zeros(n)
+    if V == 0: pos = (r1[:, :3] - 0.5) * vs[:, None]
     elif V == 1: pos = odir * rad[:, None]
     elif V == 2: pos = np.stack([np.sin(ang) * rad, (r1[:, 0] - 0.5) * vs, np.cos(ang) * rad], -1)
-    elif V == 3: pos = np.stack([np.sin(ang), zero, np.cos(ang)], -1) * vs + odir * vs * P['vminrad']
+    elif V == 3: pos = np.stack([np.sin(ang), zero, np.cos(ang)], -1) * vs[:, None] + odir * (vs * K['vminrad'])[:, None]
     elif V == 5: pos = np.stack([np.sin(ang), zero, np.cos(ang)], -1) * rad[:, None]
     elif V == 6: pos = np.stack([(r1[:, 0] - 0.5) * vs, zero, zero], -1)
     else: pos = np.zeros((n, 3))
@@ -88,8 +110,9 @@ def simulate(P, rnd, frame):
     axis_dir = flat
 
     # initial velocity
-    cone = _norm(np.array(P['edir']) + _rand_dir(r1[:, 1], r1[:, 2]) * P['spread'])
-    v0 = (P['omni'] * omni + P['axis'] * axis_dir + P['vdir'] * cone + P['vrnd'] * (r1[:, :3] * 2 - 1))
+    cone = _norm(np.array(P['edir']) + _rand_dir(r1[:, 1], r1[:, 2]) * np.reshape(K['spread'], (-1, 1)))
+    kc = lambda x: np.reshape(x, (-1, 1))
+    v0 = (kc(K['omni']) * omni + kc(K['axis']) * axis_dir + kc(K['vdir']) * cone + P['vrnd'] * (r1[:, :3] * 2 - 1))
     v0 = v0 * (1 + P['vratio'] * (r0[:, 0] * 2 - 1))[:, None]
 
     # integrate
@@ -150,6 +173,21 @@ def _thin(vals, tol):
     return keep
 
 
+def _thin_wrapped(w, alive):
+    """keys for a sawtooth that MMD interpolates linearly: thin each run between wraps/spawns separately"""
+    F = len(w); cuts = [0]
+    for f in range(1, F):
+        if alive[f] != alive[f - 1] or w[f] < w[f - 1] - 1e-9:
+            cuts += [f - 1, f]
+    cuts.append(F - 1)
+    keep = set()
+    for a, b in zip(cuts[0::2], cuts[1::2]):
+        if b < a:
+            continue
+        keep |= {a + j for j in _thin(w[a:b + 1, None], 1e-4)}
+    return sorted(keep)
+
+
 def _sjis(s, n):
     b = s.encode('shift_jis', 'replace')[:n]
     return b + b'\0' * (n - len(b))
@@ -185,8 +223,14 @@ def bake(P, rnd, d, name, frames, tex_rel, write_pmx, notes):
     scroll = [k for k in (0, 1) if P['scroll'] and abs(P['inc'][k]) > 1e-9]
 
     # ---- morph budget (MMD's facial frame tops out at 255)
-    per = (2 if aniso else 1) + (1 if fades else 0)
-    total = n * per + len(scroll)
+    # texture scroll: per particle by its age (as the game and the .fx), else one texture-wide pair by timeline frame
+    scroll_pp = bool(scroll)
+    per = (2 if aniso else 1) + (1 if fades else 0) + (len(scroll) if scroll_pp else 0)
+    total = n * per + (0 if scroll_pp else len(scroll))
+    if total > MMD_MORPH_LIMIT and scroll_pp:
+        notes.append('baked: per-particle scroll morphs would exceed %d morphs; the whole texture scrolls by timeline frame '
+                     'instead (uv_scroll_u/_v)' % MMD_MORPH_LIMIT)
+        scroll_pp = False; per -= len(scroll); total = n * per + len(scroll)
     if total > MMD_MORPH_LIMIT and fades:
         notes.append('baked: %d particles x %d morphs > %d; the fade morphs are left out (fade only in the .fx)' % (
             n, per, MMD_MORPH_LIMIT))
@@ -243,7 +287,13 @@ def bake(P, rnd, d, name, frames, tex_rel, write_pmx, notes):
         if fades:
             morphs.append(dict(type=8, name='p%03d_fade' % k, name_en='particle %d fade' % k, panel=4, materials=[k],
                                diffuse_mul=(1, 1, 1, 0)))
-    for ax in scroll:
+    if scroll_pp:            # per particle: offset one full tile at weight 1 (the sampler wraps)
+        for k in range(n):
+            vs_ = [i for i in range(V) if vb[i] == 2 + k]
+            for ax in scroll:
+                morphs.append(dict(type=3, name='p%03d_s%s' % (k, 'uv'[ax]), name_en='particle %d scroll %s' % (k, 'uv'[ax]),
+                                   panel=4, offsets=[(i, (1.0, 0, 0, 0) if ax == 0 else (0, 1.0, 0, 0)) for i in vs_]))
+    for ax in ([] if scroll_pp else scroll):
         morphs.append(dict(type=3, name='uv_scroll_' + 'uv'[ax], name_en='uv scroll ' + 'uv'[ax], panel=4,
                            offsets=[(i, (1.0, 0, 0, 0) if ax == 0 else (0, 1.0, 0, 0)) for i in range(V)]))
     frames_disp = [('Particles', 'Particles', [1] + list(range(2, 2 + n)))]
@@ -287,12 +337,21 @@ def bake(P, rnd, d, name, frames, tex_rel, write_pmx, notes):
             w = np.clip(w, 0, 1)
             for f in _thin(w[:, None], 1e-4):
                 morph_keys.append((nm, f, float(w[f])))
-    for ax in scroll:          # whole-texture scroll by timeline frame (the game scrolls per particle age)
+    if scroll_pp:              # each particle's texture scrolls by its own age, wrapped to one tile (sawtooth keys)
+        ages = np.array([s['age'] for s in sims])                        # F x n
+        for k in range(n):
+            for ax in scroll:
+                w = np.where(alive[:, k], np.mod(np.clip(ages[:, k], 0, None) * P['inc'][ax], 1.0), 0.0)
+                nm = 'p%03d_s%s' % (k, 'uv'[ax])
+                # a key every frame where the value wraps or the particle (re)spawns; linear runs are thinned
+                for f in _thin_wrapped(w, alive[:, k]):
+                    morph_keys.append((nm, f, float(w[f])))
+    for ax in ([] if scroll_pp else scroll):   # whole-texture scroll by timeline frame
         w = np.mod(np.arange(frames) * P['inc'][ax], 1.0)
         for f in range(frames):
             morph_keys.append(('uv_scroll_' + 'uv'[ax], f, float(w[f])))
     _write_vmd(os.path.join(d, name + '_baked.vmd'), name + '_baked', bone_keys, [])
     _write_vmd(os.path.join(d, name + '_baked_morph.vmd'), name + '_baked', [], morph_keys)
-    return dict(pmx=pmx_path, particles=n, frames=frames, morphs=len(morphs), bone_keys=len(bone_keys),
+    return dict(pmx=pmx_path, particles=n, frames=frames, morphs=len(morphs), bone_keys=len(bone_keys), scroll_pp=scroll_pp,
                 morph_keys=len(morph_keys), quads=len(planes), HX=HX, HY=HY, A0=A0, fades=fades, aniso=aniso,
                 scroll=scroll, sims=sims, alive=alive)

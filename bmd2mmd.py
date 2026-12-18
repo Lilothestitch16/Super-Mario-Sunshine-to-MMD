@@ -508,6 +508,17 @@ MAP_MODES = {0: 'none', 1: 'envmap_basic', 2: 'projmap_basic', 3: 'viewprojmap_b
              7: 'envmap', 8: 'projmap', 9: 'viewprojmap', 10: 'envmap_old_effect', 11: 'envmap_effect'}
 
 
+def pre_anchor_call():
+    """optional step before the billboard: SMS_PRE_ANCHOR(pos) (sun2pmx: undo the scale morph, the effect scales)"""
+    return ['#ifdef SMS_PRE_ANCHOR', '    SMS_PRE_ANCHOR(In.Pos);', '#endif']
+
+
+def anchor_call(P):
+    """optional per-model placement after the billboard (sun2pmx: sun parts placed relative to the camera).
+    A model's <name>_billboard.fxsub may define SMS_ANCHOR(pos, nrm, origin, restpos); default: nothing."""
+    return ['#ifdef SMS_ANCHOR', '    SMS_ANCHOR(In.Pos, In.Normal, %sOrigin, SMS_RestPos);' % P, '#endif']
+
+
 def hermite_hlsl(name, keys):
     if len(keys) == 1:
         return 'float %s(float f) { return %s; }' % (name, f(keys[0][1]))
@@ -550,7 +561,9 @@ def safe_ident(s):
 
 class MatGen:
     def __init__(self, bmd, mi, pmx_index, tex_files, anims=None, kalpha_morphs=(), prefix=None, bb=None, uvmorph=(),
-                 hide_morphs=()):
+                 hide_morphs=(), brk=None, origin=(0.0, 0.0, 0.0)):
+        self.brk = brk          # (duration, [BRK anims of this material]) - TEV colour register animation
+        self.origin = origin    # rest position of this material's bone (MMD units), for SMS_ANCHOR
         self.hide_morphs = list(hide_morphs)   # PMX material morph names that hide this material (CONTROLOBJECT weight)
         self.uvmorph = set(uvmorph)   # texture matrices animated by UV morphs: the shader applies identity for them
         self.kalpha_morphs = [(k, n) for k, n in kalpha_morphs if uses_konst_alpha(bmd.materials[mi], k)]
@@ -822,6 +835,15 @@ class MatGen:
             L.append('static const float4 %sTEVREG%d = %s;  // s10 %s' % (P, i, fv([x / 255 for x in c]), c))
         for k, mname in self.kalpha_morphs:
             L.append('float %sMorphK%dA : CONTROLOBJECT < string name = "(self)"; string item = "%s"; >;' % (P, k, mname))
+        L.append('static const float3 %sOrigin = %s;   // rest position of bone "%s" (SMS_ANCHOR)' % (
+            P, fv(self.origin), self.bb['bone'] if self.bb else '?'))
+        if self.brk:
+            dur, ans = self.brk
+            for an in ans:
+                L.append('// BRK: %s%d animated (Hermite keys: frame, value 0-255, tanIn, tanOut), loop %d frames' % (
+                    'tevColor' if an['kind'] == 'C' else 'konst K', an['id'], dur))
+                for ch in 'rgba':
+                    L.append(hermite_hlsl('%sBRK_%s%d_%s' % (P, an['kind'], an['id'], ch), an['keys'][ch]))
         for k, hname in enumerate(self.hide_morphs):
             L.append('float %sHide%d : CONTROLOBJECT < string name = "(self)"; string item = "%s"; >;   // hide morph' % (P, k, hname))
         hidew = 'saturate(%s)' % ' + '.join('%sHide%d' % (P, k) for k in range(len(self.hide_morphs))) if self.hide_morphs else None
@@ -874,7 +896,10 @@ class MatGen:
         L.append('SMS_VSOUT %sVS(SMS_VSIN In)' % P)
         L.append('{')
         L.append('    SMS_VSOUT Out = (SMS_VSOUT)0;')
+        L += pre_anchor_call()
+        L.append('    float4 SMS_RestPos = In.Pos;')
         L += bbcall
+        L += anchor_call(P)
         L.append('    Out.Pos = mul(In.Pos, WorldViewProjMatrix);')
         L.append('    Out.WPos = mul(In.Pos, WorldMatrix).xyz;')
         L.append('    Out.ScrPos = Out.Pos;')
@@ -900,6 +925,19 @@ class MatGen:
         if hidew:
             L.append('    SMS_HideClip(In.ScrPos, %s);   // hide morph: dithered fade-out' % hidew)
         L.append('    float4 r0 = %sTEVREG0, r1 = %sTEVREG1, r2 = %sTEVREG2, prev = %sTEVREG3;' % (P, P, P, P))
+        if self.brk:
+            dur, ans = self.brk
+            L.append('    { float bf = SMS_AnimFrame(%d);   // BRK frame' % dur)
+            regs = {('C', 0): 'r0', ('C', 1): 'r1', ('C', 2): 'r2', ('C', 3): 'prev',
+                    ('K', 0): 'K0', ('K', 1): 'K1', ('K', 2): 'K2', ('K', 3): 'K3'}
+            for an in ans:
+                fn = '%sBRK_%s%d_' % (P, an['kind'], an['id'])
+                v = 'float4(%sr(bf), %sg(bf), %sb(bf), %sa(bf)) / 255.0' % (fn, fn, fn, fn)
+                L.append('      %s = %s;' % (regs[(an['kind'], an['id'])], 'saturate(%s)' % v if an['kind'] == 'K' else v))
+            L.append('    }')
+        L.append('#ifdef SMS_TEVREG0_ALPHA')
+        L.append('    r0.a = SMS_TEVREG0_ALPHA(%d) / 255.0;   // tevColor[0].a set by game code (J3D material %d)' % (self.mi, self.mi))
+        L.append('#endif')
         L.append('    float4 tex, ras, kon;')
         L += tev
         q = 'round(result.a * 255.0)'
@@ -946,7 +984,10 @@ class MatGen:
         L.append('SMS_ZOUT %sZVS(SMS_VSIN In)' % P)
         L.append('{')
         L.append('    SMS_ZOUT Out;')
+        L += pre_anchor_call()
+        L.append('    float4 SMS_RestPos = In.Pos;')
         L += bbcall
+        L += anchor_call(P)
         L.append('    Out.Pos = mul(In.Pos, SMS_LightWVP); Out.Sh = Out.Pos;')
         if hidew:
             L.append('    if (%s >= 0.5) { Out.Pos = SMS_HIDDEN_POS; Out.Sh = Out.Pos; }   // hide morph: no self-shadow' % hidew)
@@ -1302,7 +1343,8 @@ def parse_hide_morphs(items):
 
 def convert(path, outdir, scale, name, bmt=None, btks=(), tex_format='dds', kalpha_morphs=(), scale_morphs=(),
             billboard=None, normalize_normals=False, smooth_angle=60.0, mmd_unlit='auto', sky=None,
-            btk_mode='shader', btk_loops=1, btk_tol=1e-4, btk_adduv=True, hide_morphs=None):
+            btk_mode='shader', btk_loops=1, btk_tol=1e-4, btk_adduv=True, hide_morphs=None, brks=(), anchor=None,
+            model_scale_morphs=()):
     """btk_mode 'shader' bakes .btk into the effects; 'uvmorph' turns it into PMX UV morphs plus <name>_btk.vmd.
     hide_morphs: [(morph name, [joint names])] material morphs that hide every PMX material on those joints and their
     children. None = DEFAULT_HIDE_MORPHS for this model name (map: Hide_Interiors), [] = none."""
@@ -1319,6 +1361,13 @@ def convert(path, outdir, scale, name, bmt=None, btks=(), tex_format='dds', kalp
             an['duration'] = A['duration']; an['loop'] = A['loop']
             anims.setdefault(an['material'], {})[an['texmtx']] = an
         print('  applied texture animation %s (%d frames, %d texmtx tracks)' % (os.path.basename(btk), A['duration'], len(A['anims'])))
+    brk_of = {}    # material name -> (duration, [TEV colour register anims])
+    for brk in brks:
+        B = j3danim.parse_brk(brk)
+        for an in B['anims']:
+            brk_of.setdefault(an['material'], (B['duration'], []))[1].append(an)
+        print('  applied TEV colour animation %s (%d frames, %d register tracks on %s)' % (
+            os.path.basename(brk), B['duration'], len(B['anims']), ', '.join(sorted({a['material'] for a in B['anims']}))))
     os.makedirs(outdir, exist_ok=True)
     for sub in ('tex', 'fx', 'fx/sub'):
         os.makedirs(os.path.join(outdir, sub), exist_ok=True)
@@ -1581,6 +1630,13 @@ def convert(path, outdir, scale, name, bmt=None, btks=(), tex_format='dds', kalp
                 morphs.append(dict(type=1, name='%s_s%s' % (bmd.joints[j]['name'], axn),
                                    name_en='%s scale %s' % (bmd.joints[j]['name'], axn), panel=4, offsets=offs))
             print('  scale morphs %s_sx/_sy/_sz (%d vertices)' % (bmd.joints[j]['name'], len(vids)))
+    for ms_ in model_scale_morphs:
+        # whole-model scale about the model origin: at weight 1 every vertex is scaled by `factors` (game X, Y, Z)
+        f_ = np.asarray(ms_['factors'], float)
+        offs = [(vi, tuple(p_ * (f_ - 1))) for vi, p_ in enumerate(V['pos']) if np.any(np.abs(p_ * (f_ - 1)) > 1e-9)]
+        morphs.append(dict(type=1, name=ms_['name'], name_en=ms_.get('name_en', ms_['name']), panel=4, offsets=offs))
+        print('  scale morph %s: x%s about the model origin at weight 1 (%d vertices)' % (
+            ms_['name'], '/'.join('%g' % x for x in f_), len(offs)))
     model = dict(morphs=morphs, name=name, comment='Converted from %s' % os.path.basename(path) + (' + %s' % os.path.basename(bmt) if bmt else '') +
         ' by bmd2mmd. UV=TEX0, AddUV1=TEX1+LightCh0.rg, AddUV2=CLR0 vertex color, AddUV3=LightCh1, AddUV4=TEX2+LightCh0.ba (channels baked with the game sun).',
         verts=dict(pos=V['pos'], nrm=V['nrm'], uv=V['uv'], add=add, bone=V['bone']),
@@ -1620,6 +1676,10 @@ def convert(path, outdir, scale, name, bmt=None, btks=(), tex_format='dds', kalp
             '' if j in geom else ', no geometry'))
     for (ji, gm), (mc, mode) in shape_macros.items():
         BL.append('#define %-40s %-30s // only the SHP1-billboarded shapes of "%s" (game: %s)' % (mc, BB_MACROS[mode], jnames[ji], BB_MODES[gm]))
+    if anchor:
+        BL.append('')
+        BL.append('// ---- placement after the billboard (SMS_ANCHOR) and code-driven tevColor[0].a (SMS_TEVREG0_ALPHA)')
+        BL += anchor.splitlines()
     BL.append('#endif')
     open(os.path.join(outdir, 'fx', bb_file), 'w', encoding='utf-8').write('\n'.join(BL) + '\n')
     combined = ['// %s_all.fx - assign this ONE effect to the whole model in MMEffect.' % name,
@@ -1632,7 +1692,8 @@ def convert(path, outdir, scale, name, bmt=None, btks=(), tex_format='dds', kalp
         bb = dict(chain=[(mc, jnames[a_], rest_axes(a_)) for mc, a_ in bb_chain(ji, gm)],
                   bone=jnames[ji], game=BB_MODES[gm], file='fx/' + bb_file)
         g = MatGen(bmd, mi, pi, tex_files, anims.get(m['name']), kalpha_morphs, prefix=sub_prefix(mi, ji, gm), bb=bb,
-                   uvmorph=uvm_ks.get(m['name'], ()), hide_morphs=hide_of.get(pi, ()))
+                   uvmorph=uvm_ks.get(m['name'], ()), hide_morphs=hide_of.get(pi, ()),
+                   brk=brk_of.get(m['name']), origin=tuple(bones[ji]['pos']))
         code, used = g.fxsub('../tex/')
         base = sub_base(mi, ji, gm)
         open(os.path.join(outdir, 'fx', 'sub', base + '.fxsub'), 'w', encoding='utf-8').write(code)
@@ -1661,11 +1722,15 @@ if __name__ == '__main__':
     ap.add_argument('--tex', choices=['dds', 'png'], default='dds', help='texture output format (default dds with mipmaps)')
     ap.add_argument('--kalpha-morph', type=int, action='append', default=[], metavar='N',
                     help='add a PMX material morph "KN_Alpha_0" that fades TEV konst colour N alpha to 0 (via MME CONTROLOBJECT)')
+    ap.add_argument('--brk', action='append', default=[], metavar='FILE.brk',
+                    help='TEV colour register animation (TRK1), looped on the MMD timeline in the effects. Repeatable')
     ap.add_argument('--hide-morph', action='append', default=None, metavar='NAME=JOINT[,JOINT...]',
                     help='add a PMX material morph NAME that hides every material on these joints and their child joints '
                          '(weight 1 = gone; the effects read it via CONTROLOBJECT). Repeatable. Default for map: '
                          'Hide_Interiors=01house,cafe (boathouse and cafe interiors); --no-hide-morphs turns defaults off')
     ap.add_argument('--no-hide-morphs', action='store_true', help='no hide morphs, not even the model\'s defaults')
+    ap.add_argument('--model-scale-morph', action='append', default=[], metavar='NAME=SX[,SY,SZ]',
+                    help='vertex morph NAME scaling the whole model about its origin (weight 1 = the factors). Repeatable')
     ap.add_argument('--scale-morphs', nargs='+', default=[], metavar='JOINT',
                     help='add per-axis vertex morphs JOINT_sx/_sy/_sz (or "all") so bck2vmd can drive joint scale')
     ap.add_argument('--btk', action='append', default=[], help='.btk texture animation(s) to bake into the shaders')
@@ -1696,4 +1761,6 @@ if __name__ == '__main__':
     convert(a.bmd, a.outdir, a.scale, a.name or os.path.splitext(os.path.basename(a.bmd))[0], a.bmt, a.btk, a.tex,
             a.kalpha_morph, a.scale_morphs, parse_bb_overrides(a.billboard), a.normalize_normals, a.smooth_angle,
             a.mmd_unlit, a.sky, a.btk_mode, a.btk_loops, a.btk_tol, not a.btk_adduv_shader,
-            [] if a.no_hide_morphs else (parse_hide_morphs(a.hide_morph) if a.hide_morph else None))
+            [] if a.no_hide_morphs else (parse_hide_morphs(a.hide_morph) if a.hide_morph else None), a.brk,
+            model_scale_morphs=[dict(name=n_, factors=(lambda v: v * 3 if len(v) == 1 else v)(
+                [float(x) for x in f_.split(',')])) for n_, f_ in (m_.split('=', 1) for m_ in a.model_scale_morph)])

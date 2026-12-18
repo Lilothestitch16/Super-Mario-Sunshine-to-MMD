@@ -220,10 +220,26 @@ python tools/scene2morph.py --merge-only DIR [--name scene]
 ```
 It also writes the bone rig (`scene.pmx`, CSV, JSON), so pass `--models` to keep the model links. `build_all.sh` runs it, and `batch_bmd2mmd.py` converts a `scene.bin` found in its input folder (`--no-scene` skips it).
 
+**`batch_bmd2mmd.py` runs every tool of the package** on a game folder (recursively), each step with its own line in the console and in `batch_log.txt`, and a `--no-…` switch:
+
+| step | inputs | tools | output |
+|---|---|---|---|
+| `[n/N]` | `.bmd` (+ `.bmt`, `.btk`, `.brk` with the same name) | bmd2mmd | `<outdir>/<folder>/<model>/` PMX, effects, `_btk.vmd` |
+| `[anim]` | `.bck`; `.btk` that isn't a model's own | batch_anim2vmd, bck2vmd, btk_morph | VMD next to the model folders; a UV-morph PMX + VMD per extra `.btk` |
+| `[bti]` | `.bti` | bti2png, bti2pmx | `bti/*.dds`; `flag*.bti` → `bti_pmx/<flag>/` (flag), `wave.bti` → plane, as build_all.sh |
+| `[jpa]` | `.jpa` | jpa2pmx, jpa_bake | `effects/<name>/` particle PMX + .fx, `_baked.pmx` + `_baked.vmd` + `_baked_morph.vmd` (`--no-jpa-bake`: carrier only) |
+| `[ddsmips]` | DDS in `<outdir>` | ddsmips | old-filter mip levels rebuilt |
+| `[flags]`, `[sun]`, `[scene]` | scene.bin | flags2pmx, sun2pmx, scene2morph, scene2pmx | see below |
+| `[pmm]` | scene.bin | scene2pmm, check_pmm | `scene.pmm` (`--pmm-name`, `--pmm-root`), read back to the last byte |
+| `[validate]` | (with `--validate`) | validate_fx, validate_simple_fx | every generated shader compiled with glslangValidator |
+
+Tested on a game-style folder (scene.bin, map.bmd, the sun folder with `glow.brk`, a flag `.bti`, `ms_pinna_funsui.jpa`, an extra `.btk`): every step ran, 0 failures, all shaders compiled, and the PMM read back exactly. (`.bck` goes through the same code as `batch_anim2vmd.py`; there was no `.bck` in the test inputs.)
+
 **`batch_bmd2mmd.py` and old textures:** after the models, a **`[ddsmips]`** pass checks every DDS in `<outdir>`. Textures left there by an earlier version get their generated mip levels rebuilt alpha-weighted (see "Textures"); textures converted in this run, and ones already fixed, are reported as already right. It runs before the scene steps, so `flags2pmx` copies repaired flag textures. `--no-ddsmips` skips it.
 
 **`batch_bmd2mmd.py` and scene.bin:** after the models, it runs three steps for each scene.bin, each with its own line in the console and in `batch_log.txt`:
 1. **`[flags]` flags2pmx:** the scene's flags at their scene.bin size → `<outdir>/bti_pmx/<flag>_<y>x<z>/`. Textures are the flag `.bti` files found anywhere under the input folder (in the game's layout, `scene/mapObj/flagWhite.bti` etc.), else flags bti2pmx already put in `<outdir>/bti_pmx/`. A flag with no texture is named in the log and skipped. This runs before scene2morph so the flag placements link to their sized PMX.
+   The game's sun models among the input `.bmd` files (`sun/model.bmd`, `glow.bmd`, `sun_lensfx.bmd`) are converted like the others but also get the **`SunModelScale`** morph (the SunModel's scene.bin scale × 0.4 = 12, read from the scene.bin the batch finds); their log line says `morph SunModelScale x12/12/12`. `--no-sun-scale-morph` leaves it out.
 2. **`[sun]` sun2pmx:** the SunModel billboard → `<outdir>/sun/`. The size comes from the SunModel scale; when the input folder has `sun/model.bmd` (the game's layout), it gives the exact size. `--sun-model` picks another file, `--sun-texture` adds the sprite art.
 3. **`[scene]` scene2morph**, as before.
 
@@ -262,13 +278,32 @@ or `PMM_ROOT="C:\MMD\UserFile\SMS" sh tools/build_all.sh ...`. Options: `--no-st
 The game draws the sun from scene.bin's `SunModel` (`太陽モデル`): game position (200000, 500800, 197800), scale 30. `SunMgr` adds a lens flare. From the decompiled `TSunModel` (doldecomp/sms, `src/Camera/sunmodel.cpp`):
 - **The position is only a direction.** Every frame the sun model (`/scene/sun/model.bmd` with a scrolling `model.btk`) is placed **250,000 game units from the camera**, toward the SunModel position.
 - **The scale sets the size.** On load the game multiplies it by **0.4**, so scale 30 → **12** on every axis (rotation is 0).
-- **`sun.fx`'s disc radius comes from that scale:** 0.014 × 12 = 0.168 is the game's sun-visibility ring in screen coordinates, which at the default gameplay field of view (50°) is **4.48°** (it was a hard-coded 3° before). With the real model, `--sun-model model.bmd` gives the exact size instead: atan(model radius × scale × 0.4 / 250000). `--fovy` changes the field of view used for the estimate. (`billboard_sun` / `太陽の看板` are different objects, the rotating sun signboards.)
+- **`sun.fx`'s disc radius comes from that scale:** 0.014 × 12 = 0.168 is the game's sun-visibility ring in screen coordinates, which at the default gameplay field of view (50°) is **4.48°** (it was a hard-coded 3° before). `--fovy` changes the field of view used for the estimate. (model.bmd's own radius is no measure of the disc: it is a large halo quad, about 25,700 game units, mostly faint corona.) (`billboard_sun` / `太陽の看板` are different objects, the rotating sun signboards.)
 - **The PMX:** `sun.pmx` has one quad and a **`sun` bone** resting at the SunModel position (25000, 62600, -24725 in MMD units). That's 60.7° up, the same direction as the PMM light and the sun used for the baked channels.
 - **The effect:** `sun.fx` keeps the quad facing the camera and places it along the camera-to-sun direction at a fixed distance inside the sky dome, with a constant angular size. MMD's far clip never cuts it off, and buildings still hide it.
 - **In the PMM:** it's loaded right after the sky. Move the `sun` bone to move the sun.
 - **Controls:** distance, disc radius (degrees; default from the SunModel scale), glow size, sun and glow colors, intensity.
-- **No game texture yet:** the sprite is a generated disc and glow, because none of the uploads contain the sun texture. To use the real one: `python tools/sun2pmx.py scene.bin <package> --texture sun.bti --sun-model model.bmd` (both from the stage archive's `sun/` folder; or set `SUN_TEXTURE` for build_all.sh).
-- The lens flare (`SunMgr`) isn't reproduced.
+- **The generated disc** in `sun.fx` stands in when the game's sun models aren't available. With them (below) it is off by default (`Generated disc` slider).
+
+### The game's sun, lens glow and lens flare (`sun2pmx.py --sun-dir`)
+Given the game's sun folder, `sun2pmx` converts its three models with `bmd2mmd` (billboards, `.btk`, `.brk`) and places each one the way the decompiled game code does, on MMD's camera:
+
+| part | files | game code | what the effect does |
+|---|---|---|---|
+| `sun/sun_model/` | model.bmd + model.btk | `TSunModel` | the sun in the world, 250,000 game units from the camera toward the `sun` bone, scale 30 × 0.4 = 12; billboarded halo layers; material 1's TEV colour 0 alpha = EaseOut(50, 255, visibility); not drawn beyond 3 screens off-centre |
+| `sun/sun_glow/` | glow.bmd + glow.btk + glow.brk | `TLensGlow` | flat on the screen at the sun's screen position, 0.02 screen pixels (of 448) per model unit (`--sunset`: 0.02–0.03 by visibility); `.brk` flickers its konst colours on a 30-frame loop; TEV colour 0 alpha = 0 up to 2 of 17 visible points, then EaseOut(0, 255, (visible − 2) / 15); hidden beyond 1.5 screens |
+| `sun/sun_lensfx/` | sun_lensfx.bmd | `TLensFlare` | at the sun, scale (60, 60, 80), its Z axis aimed at the point on the near plane (10 units) at −30000 × the sun's screen position, so the 11 billboarded elements run from just past the sun through the screen centre to the far side; alpha = EaseOut(75 × visibility, 255, visibility), 0 beyond 1.75 screens, hidden beyond 3 |
+
+- **Placement:** all three follow `sun.pmx`'s `sun` bone (or the scene position if `sun.pmx` isn't loaded). **Distance** stands for the game's 250,000 units: everything is scaled with it around the camera, so the picture is the same at any distance. A numeric check over 40 random cameras (fov 20–60°, 4:3 and 16:9) puts every vertex on the same pixel at Distance 9000, 2000 and 31250 (= the game's 1:1), the glow at exactly the game's screen size, and every flare element on the line through the sun and the screen centre.
+- **Visibility:** the game counts how many of 17 points around the sun aren't covered by geometry and fades the glow and flare by that. An MMD effect can't read that, so a **Visibility** slider (1 = sun in the open) stands in for it; keyframe it where buildings cover the sun. The game's frame-to-frame easing of these fades is left out.
+- **Billboards:** the BMD's billboard bones (2 in model, 2 in glow, 11 in sun_lensfx) are kept, as in every bmd2mmd model (`<part>_billboard.fxsub`).
+- **`SunModelScale` morph** (all three parts, facial panel "Other"): scales the whole model about its origin by the SunModel's scale × 0.4, i.e. scene.bin's 30 → **12** on every axis, the size `TSunModel` draws (the raw 30 would be 2.5× too big). It is for plain MMD and other effects; the package's effects place and size the sun themselves, so they take the morph back out first (`SMS_PRE_ANCHOR`, before the billboard) and the picture is the same at any morph weight. In the game only the sun model is scaled by the SunModel; the glow and flare have their own fixed scales (0.02 on screen, 60/60/80), which the effects apply. `bmd2mmd.py --model-scale-morph NAME=SX[,SY,SZ]` adds such a morph to any model.
+- **In the PMM:** the sun model is drawn right after `sun.pmx` (behind the stage); the glow and the flare are the last two models, over everything, like the game.
+- **Usage:** `python tools/sun2pmx.py scene.bin <package> --sun-dir <game sun folder>` (or `--sun-model .../model.bmd`: its folder is used). `batch_bmd2mmd.py` picks up a `sun/` folder with `model.bmd` in its input, and `build_all.sh` uses `SUN_DIR` or the folder of `sun_lensfx.bmd`. Uploaded names with a `<hash>-` prefix are recognised.
+
+**bmd2mmd additions behind this (usable for any model):**
+- **`--brk FILE.brk`:** TEV colour register animation (J3D `TRK1`, colour and konst registers), Hermite keys looped on the MMD timeline in the effects.
+- **Placement hook:** a model's `<name>_billboard.fxsub` may define `SMS_PRE_ANCHOR(pos)`, run before the billboard, `SMS_ANCHOR(pos, normal, origin, restpos)`, run after the billboard and before projection, and `SMS_TEVREG0_ALPHA(material)`, the value game code writes into TEV colour 0's alpha. Without them the effects are unchanged (map.pmx: same PMX, all 232 shader entry points compile).
 
 ## Particle effects (`tools/jpa2pmx.py`)
 Each .jpa (JEFFjpa1) becomes a **particle carrier PMX**: N quads (the most particles the emitter can have alive), all skinned to an **`emitter`** bone. Each quad carries its particle index and random seeds in AddUV1/AddUV3. The matching `.fx`, applied automatically by the `.emd`, runs the emitter on the GPU from the decoded JPA blocks:
@@ -277,7 +312,8 @@ Each .jpa (JEFFjpa1) becomes a **particle carrier PMX**: N quads (the most parti
 - **BSP1 (shape):** billboard, Y-billboard or velocity-aligned quads (Direction/Stripe/Line) using the JPA 50-unit base quad × base size. Prm/env colors, with their color-animation tables baked into a small `*_colorramp.dds`. The TEV color combine for `colorInSelect`, blend factors, Z mode and the alpha test.
 - **ESP1:** alpha and scale in/out timing, and rotation (angle, speed, random).
 - **ETX1:** the second texture as a mask. Indirect distortion is noted, not emulated.
-- **KFA1:** InitialVelDir keys are averaged; other key types are noted.
+- **KFA1 (emitter key animation):** VolumeSize, VolumeSweep, VolumeMinRad, LifeTime, InitialVelOmni, InitialVelAxis, InitialVelDir and Spread keys are Hermite curves on the emitter clock; each particle takes the value at the frame it spawned (looped when the key track loops), in the .fx and in the bake alike. Rate, Moment and Scale keys are noted, not emulated.
+- **Texture scroll (BSP1):** the main texture scrolls by `incTrans` per frame of each particle's age (the mask/second texture doesn't scroll), in the .fx and in the bake.
 
 | effect | what it is | particles |
 |---|---|---|
@@ -299,15 +335,16 @@ Each .jpa (JEFFjpa1) becomes a **particle carrier PMX**: N quads (the most parti
 |---|---|
 | `<name>_baked.pmx` | one bone `p###` per particle (child of `emitter`) carrying **crossed quads**: 3 for billboards, 2 for Y-billboards and for velocity-stretched shapes (Direction/Stripe/Line), which the bone turns onto the particle's velocity. One material per particle. The quads rest collapsed at the bone and get their size from morphs, so a dead particle is simply size 0. |
 | `<name>_baked.vmd` | bone keys: each particle's position (and direction for stretched shapes) |
-| `<name>_baked_morph.vmd` | morph keys: per-particle size `p###_size` (or `p###_sx` / `p###_sy` when X and Y scale differently), per-particle fade `p###_fade` (material morph: alpha × (1 − weight)), and the texture scroll UV morphs `uv_scroll_u` / `uv_scroll_v` |
+| `<name>_baked_morph.vmd` | morph keys: per-particle size `p###_size` (or `p###_sx` / `p###_sy` when X and Y scale differently), per-particle fade `p###_fade` (material morph: alpha × (1 − weight)), and the texture scroll as UV morphs: `p###_su` / `p###_sv` per particle, keyed by its own age (one full tile at weight 1, so the wrapping sampler repeats it), or one texture-wide pair `uv_scroll_u` / `uv_scroll_v` by timeline frame when per-particle morphs would pass MMD's 255 |
 
 - **How it's made:** the emitter is simulated ahead of time with the vertex shader's own math, ported 1:1 with the same per-particle random numbers, once per MMD frame (30 game frames per second, MMD frame 0 = effect frame 0). Keys that linear interpolation already reproduces are dropped. Reading the files back and evaluating them like MMD matches the simulation within 0.00002 MMD units on every corner, every particle, every frame.
 - **Length:** one cycle for burst effects, 300 frames (10 s) for continuous ones; `--bake-frames N` changes it.
 - **Using it:** load `<name>_baked.pmx`, then both VMDs onto it. Move the `emitter` bone to place it, as with the MME version.
 - **With MME:** `<name>_baked.emd` applies the same `<name>.fx`, which draws one camera-facing quad per particle and ignores the baked bones and morphs (the other crossed quads are skipped). Leave the effect's Start frame / Speed at 0 / 1 and it stays in step with the VMDs.
-- **Without MME, by design:** quads face fixed directions (crossed) rather than the camera; particle spin isn't baked; additive blending becomes normal alpha blending; colour uses the first colour of the colour ramp (the ramp's alpha is in the fade keys); texture scroll moves the whole texture by timeline frame rather than per particle age. These are printed as notes.
+- **Without MME, by design:** quads face fixed directions (crossed) rather than the camera; particle spin isn't baked; additive blending becomes normal alpha blending; colour uses the first colour of the colour ramp (the ramp's alpha is in the fade keys); the mask (second texture) isn't applied. These are printed as notes.
 - **MMD morph limit:** MMD lists at most 255 morphs. If particles × morphs per particle would exceed it, the fade morphs are left out first, and the tool says which `--max-particles` fits.
-- The six effects in `effects/` are not baked yet: their .jpa sources aren't in the package. With them: `python tools/jpa2pmx.py *.jpa -o effects --bake`.
+- **`effects/ms_pinna_funsui` is built from the game's .jpa** (21 StripeCross jets, continuous): the PMX/.fx plus `ms_pinna_funsui_baked.pmx`, `_baked.vmd` (bone keys) and `_baked_morph.vmd` (21 size morphs and 42 per-particle scroll UV morphs, 63 in all). Its KFA1 track animates InitialVelDir 118 → 116 → 118 over a 30-frame loop, so the jets rise and fall; that is now emulated instead of averaged. Checked: the key curve against `j3danim.hermite` (3e-14) and the generated HLSL run as Python (identical); every quad corner of the bake read back from the files against the simulation (≤ 3e-5 MMD units, 300 frames); every vertex UV against corner × tiling + increment × age, mod 1 (exact). The other five effects aren't baked yet (no .jpa sources in the package); `build_all.sh` now bakes every effect it converts.
+- **Scale:** the fountain's three scene.bin placements are scale (1, 1, 1), and the game ignores the placement scale anyway: `TEffectPinnaFunsui::emitEffect` builds the effect matrix from position and rotation only (`MsMtxSetXYZRPH`) and never calls `setGlobalScale`. So there is no scale to put in a morph.
 
 ## Joint animation (`tools/bck2vmd.py`)
 Converts a .bck to a .vmd for the PMX that bmd2mmd made from the same .bmd. Every frame is evaluated with J3D's Hermite curves, the animated joint matrices are composed as J3D does, and each bone gets the VMD translation/rotation that reproduces them in MMD. This was checked against MMD's skinning formula with a synthetic animation: maximum error 6e-14 units. VMD bones can't scale, so scale tracks become keys for per-axis vertex morphs `<joint>_sx/_sy/_sz`, which bmd2mmd adds with `--scale-morphs <joint>|all`.
@@ -384,16 +421,16 @@ The flag placements in scene.bin carry scales like 1×8×2, but the game doesn't
 ## Re-running
 To convert a whole folder of `.bmd` files (recursively), keeping the BMD normals and checking each written PMX against its source:
 ```
-python tools/batch_bmd2mmd.py <input folder> <outdir> [--scale 0.125] [--tex dds|png] [--no-ddsmips] [--no-flags] [--no-sun] [--sun-model FILE] [--sun-texture FILE] [-v]
+python tools/batch_bmd2mmd.py <input folder> <outdir> [--scale 0.125] [--tex dds|png] [--no-anim] [--no-bti] [--no-jpa] [--no-jpa-bake] [--no-ddsmips] [--no-flags] [--no-sun] [--no-sun-scale-morph] [--no-pmm] [--sun-model FILE] [--sun-texture FILE] [--pmm-name NAME] [--validate] [-v]
 ```
 A same-named `.bmt` / `.btk` next to a model is applied automatically. A `scene.bin` is converted too: it is looked for in the input folder, then up to 4 folders above it (in the game's layout it sits above the model folders), or give it with `--scene path/to/scene.bin`; `--no-scene` skips it. Failures don't stop the batch; see `batch_log.txt`.
 
 One model at a time:
 ```
-python tools/bmd2mmd.py some_model.bmd outdir --name name [--scale 0.125] [--bmt some_model.bmt] [--btk anim.btk ...] [--btk-mode shader|uvmorph] [--tex dds|png]
+python tools/bmd2mmd.py some_model.bmd outdir --name name [--scale 0.125] [--bmt some_model.bmt] [--btk anim.btk ...] [--btk-mode shader|uvmorph] [--brk anim.brk ...] [--tex dds|png]
        [--billboard JOINT=MODE ...] [--hide-morph NAME=JOINT[,JOINT...] | --no-hide-morphs] [--normalize-normals] [--smooth-angle DEG] [--mmd-unlit auto|all|none] [--sky|--no-sky]
 python tools/bti2png.py *.bti -o outdir [--format dds|png]   (DDS by default)
-python tools/sun2pmx.py scene.bin package_dir [--texture sun.bti]
+python tools/sun2pmx.py scene.bin package_dir [--texture sun.bti] [--sun-dir DIR | --sun-model model.bmd] [--sunset]
 python tools/scene2pmm.py scene.bin package_dir out.pmm [--root WINPATH]
 python tools/jpa2pmx.py effect.jpa -o outdir [--bake [--bake-frames N]]
 python tools/bck2vmd.py model.bmd anim.bck out.vmd

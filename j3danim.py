@@ -81,3 +81,33 @@ def parse_bck(path):
             axes['XYZ'[ax]] = c
         joints.append(axes)
     return dict(loop=loop, duration=dur, joints=joints)
+
+
+def parse_brk(path):
+    """J3D BRK (TRK1 TEV register colour animation).  Returns dict(loop, duration, anims) where each anim is
+    dict(material, kind 'C' (TEV colour register tevColor[id]) or 'K' (konst colour), id, keys=dict(r,g,b,a))
+    with Hermite keys (frame, value 0-255 scale, tanIn, tanOut) like parse_btk."""
+    d = open(path, 'rb').read()
+    assert d[:8] == b'J3D1brk1', 'not a BRK'
+    o = 0x20
+    assert d[o:o + 4] == b'TRK1'
+    loop, _, dur, ncreg, nkreg = be('BBHHH', d, o + 8)
+    creg_counts = be('4H', d, o + 0x10); kreg_counts = be('4H', d, o + 0x18)
+    oCA, oKA, oCRemap, oKRemap, oCName, oKName = be('6I', d, o + 0x20)
+    oC = be('4I', d, o + 0x38); oK = be('4I', d, o + 0x48)
+    def tables(offs, counts):
+        return [be('%dh' % n, d, o + of) if n else () for of, n in zip(offs, counts)]
+    Ct, Kt = tables(oC, creg_counts), tables(oK, kreg_counts)
+    anims = []
+    for kind, n, oA, oName, T in (('C', ncreg, oCA, oCName, Ct), ('K', nkreg, oKA, oKName, Kt)):
+        if not n:
+            continue
+        names = read_name_table(d, o + oName)
+        for i in range(n):
+            base = o + oA + i * 28
+            keys = {}
+            for ci, ch in enumerate('rgba'):
+                cnt, idx, tan = be('3H', d, base + ci * 6)
+                keys[ch] = _keys(T[ci], cnt, idx, tan, 1.0)
+            anims.append(dict(material=names[i], kind=kind, id=d[base + 24], keys=keys))
+    return dict(loop=loop, duration=dur, anims=anims)
