@@ -2,7 +2,8 @@
 
   [n/N]     every .bmd -> PMX (bmd2mmd), with its .bmt, .btk (UV morphs + VMD) and .brk (TEV colour animation)
   [anim]    every .bck -> VMD, and every .btk that isn't a model's own -> UV-morph PMX + VMD (batch_anim2vmd / bck2vmd)
-  [bti]     every .bti -> <outdir>/bti/*.dds (bti2png); flag*.bti and wave.bti also as PMX in bti_pmx/ (bti2pmx)
+  [bti]     every .bti -> <outdir>/bti/*.dds (bti2png); flag*.bti also as PMX in bti_pmx/ (bti2pmx); wave.bti ->
+            bti_pmx/wave/, the game's sea-sparkle grid with its shader (wave2pmx)
   [jpa]     every .jpa -> <outdir>/effects/<name>/ particle PMX + .fx, and baked PMX + bone VMD + morph/UV VMD (jpa2pmx)
   [ddsmips] DDS files left in <outdir> by older versions get their generated mip levels rebuilt
   per scene.bin: [flags] flags2pmx, [sun] sun2pmx, [scene] scene2morph/scene2pmx, [pmm] scene2pmm (read back: check_pmm)
@@ -37,7 +38,7 @@ separately: the game stores nothing to be exact to there.
 import argparse, contextlib, io, os, re, struct, sys, traceback
 import numpy as np
 import subprocess, shutil as _shutil
-import bmd2mmd, j3d, scene2morph, flags2pmx, sun2pmx, ddsmips, jpa2pmx, bti2pmx, scene2pmm, check_pmm
+import bmd2mmd, j3d, scene2morph, flags2pmx, sun2pmx, ddsmips, jpa2pmx, bti2pmx, scene2pmm, check_pmm, wave2pmx
 import batch_anim2vmd
 
 TOOLS = os.path.dirname(os.path.abspath(__file__))
@@ -236,6 +237,8 @@ def main():
     ap.add_argument('--anim-with-pmx', action='store_true', help='.bck: also write the matching PMX with scale morphs')
     ap.add_argument('--no-bti', action='store_true', help='skip standalone .bti textures (bti2png, bti2pmx)')
     ap.add_argument('--no-jpa', action='store_true', help='skip .jpa particle effects (jpa2pmx)')
+    ap.add_argument('--wave-stage', type=int, default=None,
+                    help='SMS stage number for wave.bti\'s wave heights (TMapObjWave::load; default 30/25)')
     ap.add_argument('--no-jpa-bake', action='store_true', help='.jpa: no baked PMX + VMDs, only the MME particle carrier')
     ap.add_argument('--bake-frames', type=int, default=None, help='.jpa bake length (default: one cycle / 300 frames)')
     ap.add_argument('--max-particles', type=int, default=1024)
@@ -337,9 +340,9 @@ def main():
                         if stem.lower().startswith('flag'):
                             bti2pmx.build(src, os.path.join(a.outdir, 'bti_pmx'), 'flag', None, 16, 6, True, 'auto', a.tex)
                             made += ', bti_pmx/%s (flag)' % stem.lower()
-                        elif stem.lower() == 'wave':
-                            bti2pmx.build(src, os.path.join(a.outdir, 'bti_pmx'), 'plane', 200.0, 1, 6, True, 'auto', a.tex)
-                            made += ', bti_pmx/%s (plane)' % stem.lower()
+                        elif stem.lower() == 'wave':          # the game's sea sparkle (TMapObjWave)
+                            wave2pmx.convert(src, os.path.join(a.outdir, 'bti_pmx'), a.wave_stage, a.scale)
+                            made += ', bti_pmx/wave (TMapObjWave grid + shader)'
                     finally:
                         _shutil.rmtree(tmp, ignore_errors=True)
                     return made, False

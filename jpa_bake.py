@@ -148,6 +148,14 @@ def simulate(P, rnd, frame):
     return dict(alive=alive, center=center, vel=mvel, half=half, alpha=alpha, prm=prm, env=env, age=age)
 
 
+def _texmtx(P, uvc):
+    """the texture matrix at time 0 (scroll keys add the motion): uv' = T/2 + S (uv - T/2 - static trans)"""
+    if not P.get('scroll'):
+        return uvc
+    T = np.asarray(P.get('mtx_tiling', (1, 1)), float) * 0.5
+    return T + np.asarray(P.get('sscale', (1, 1)), float) * (uvc - T - np.asarray(P.get('strans', (0, 0)), float))
+
+
 def _quat_x_to(d):
     """quaternion (x, y, z, w) turning +X onto unit vector d"""
     x = np.array([1.0, 0, 0]); c = float(np.dot(x, d))
@@ -205,9 +213,181 @@ def _write_vmd(path, model_name, bone_keys, morph_keys):
         fp.write(struct.pack('<III', 0, 0, 0))
 
 
-def bake(P, rnd, d, name, frames, tex_rel, write_pmx, notes):
+def _quat_from_matrix(R):
+    """quaternion (x, y, z, w) of the rotation matrix R (columns = the local axes in world space)"""
+    m = R; t = m[0, 0] + m[1, 1] + m[2, 2]
+    if t > 0:
+        s = math.sqrt(t + 1.0) * 2
+        q = [(m[2, 1] - m[1, 2]) / s, (m[0, 2] - m[2, 0]) / s, (m[1, 0] - m[0, 1]) / s, 0.25 * s]
+    elif m[0, 0] > m[1, 1] and m[0, 0] > m[2, 2]:
+        s = math.sqrt(1.0 + m[0, 0] - m[1, 1] - m[2, 2]) * 2
+        q = [0.25 * s, (m[0, 1] + m[1, 0]) / s, (m[0, 2] + m[2, 0]) / s, (m[2, 1] - m[1, 2]) / s]
+    elif m[1, 1] > m[2, 2]:
+        s = math.sqrt(1.0 + m[1, 1] - m[0, 0] - m[2, 2]) * 2
+        q = [(m[0, 1] + m[1, 0]) / s, 0.25 * s, (m[1, 2] + m[2, 1]) / s, (m[0, 2] - m[2, 0]) / s]
+    else:
+        s = math.sqrt(1.0 + m[2, 2] - m[0, 0] - m[1, 1]) * 2
+        q = [(m[0, 2] + m[2, 0]) / s, (m[1, 2] + m[2, 1]) / s, 0.25 * s, (m[1, 0] - m[0, 1]) / s]
+    q = np.array(q); q /= np.linalg.norm(q)
+    return tuple(q if q[3] >= 0 else -q)
+
+
+def stripe_frame(P, rnd, sim):
+    """per particle (n x 3 x 3) the JPADrawExecStripe frame in MMD space, columns: ribbon-0 width axis, direction,
+    ribbon-1 width axis (the particle's rotation angle already applied), as the .fx builds it"""
+    n = P['n']; M = np.array([1, 1, -1.0])
+    ye = (np.array(P['erot']) @ np.array([0, 1.0, 0])) * M
+    vel = sim['vel']; vl = np.linalg.norm(vel, axis=-1)
+    dirm = np.where(vl[:, None] > 1e-6, vel / np.maximum(vl, 1e-30)[:, None], [0, 1.0, 0])
+    side = -np.cross(ye[None, :], dirm); sl = np.linalg.norm(side, axis=-1)
+    fb = np.array([0, 1.0, 0]) if P['stripe_cross'] else np.array([1.0, 0, 0])
+    side = np.where(sl[:, None] > 1e-6, side / np.maximum(sl, 1e-30)[:, None], fb)
+    up = _norm(np.cross(side, dirm))
+    a = np.zeros(n)
+    if P['r_en']:
+        age = np.clip(sim['age'], 0, None)
+        a = P['r_angle'] + P['r_angle_rndm'] * rnd[:, 1] + (P['r_speed'] * (1 + P['r_speed_rndm'] * (rnd[:, 2] * 2 - 1))) * age
+    ca, sa = np.cos(a)[:, None], np.sin(a)[:, None]
+    w0 = ca * side + sa * up; w1 = -sa * side + ca * up
+    return np.stack([w0, dirm, w1], -1)
+
+
+def stripe_ranks(P, sim):
+    """rank (0 = newest) of each live particle among the live ones in creation order, and the live count"""
+    alive = sim['alive']; age = np.where(alive, sim['age'], np.inf); n = len(age); i = np.arange(n)
+    younger = (age[None, :] < age[:, None]) | ((age[None, :] == age[:, None]) & (i[None, :] > i[:, None]))
+    rank = np.sum(younger & alive[None, :], axis=1)
+    return np.where(alive, rank, 0), int(alive.sum())
+
+
+def bake_stripe(P, rnd, d, name, frames, tex_rel, write_pmx, notes, segments):
+    """Stripe / StripeCross: one bone per particle slot; each ribbon segment between two consecutively created
+    slots is its own material (hidden by its s###_hide morph unless both ends live); the width comes from the
+    p###_size morphs, the position along the ribbon (texture v) from the p###_v UV morphs."""
+    n = P['n']
+    sims = [simulate(P, rnd, f) for f in range(frames)]
+    alive = np.array([s['alive'] for s in sims])
+    half = np.where(alive[..., None], np.abs(np.array([s['half'] for s in sims])), 0.0)
+    HX = max(float(half[..., 0].max()), 1e-6); HY = max(float(half[..., 1].max()), 1e-6)
+    aniso = bool(P['s_en']) and (abs(P['s_in'][0] - P['s_in'][1]) > 1e-6 or abs(P['s_out'][0] - P['s_out'][1]) > 1e-6)
+    ribbons = (0, 1) if P['stripe_cross'] else (0,)
+    ranks = [stripe_ranks(P, s) for s in sims]
+    vw = np.zeros((frames, n))
+    for f, (rk, cnt) in enumerate(ranks):
+        vw[f] = np.where(alive[f], rk / max(cnt - 1, 1), 0.0)
+    per = (2 if aniso else 1) + 1
+    total = n * per + len(segments)
+    if total > MMD_MORPH_LIMIT:
+        notes.append('baked: %d morphs is more than MikuMikuDance lists (%d); use --max-particles %d or fewer' % (
+            total, MMD_MORPH_LIMIT, (MMD_MORPH_LIMIT + 1) // (per + 1)))
+
+    pos, nrm, uv, a1, a2, a3, a4, vb, faces, off = [], [], [], [], [], [], [], [], [], []
+    for (sa_, sb_) in segments:
+        for rib in ribbons:
+            base = len(pos)
+            for me, other in ((sa_, sb_), (sb_, sa_)):
+                for u in (0, 1):
+                    if rib == 0:
+                        o = np.array([(-1.0 if u == 0 else 1.0) * HX, 0, 0])
+                    else:
+                        o = np.array([0, 0, (1.0 if u == 0 else -1.0) * HY])
+                    pos.append(np.zeros(3)); nrm.append(np.array([0, 0, -1.0]) if rib == 0 else np.array([1.0, 0, 0]))
+                    uv.append(_texmtx(P, np.array([u, 0.0]))); off.append((rib, o))
+                    a1.append([me, rnd[me, 0], rnd[me, 1], rnd[me, 2]]); a2.append([other, rnd[other, 0], u, rib])
+                    a3.append([rnd[me, 3], rnd[me, 4], rnd[me, 5], rnd[me, 6]]); a4.append([0, u, 0, 1.0])
+                    vb.append(2 + me)
+            faces += [base, base + 1, base + 2, base + 1, base + 3, base + 2]
+    V = len(pos)
+    bones = [dict(name='センター', name_en='center', pos=np.zeros(3), parent=-1),
+             dict(name='emitter', name_en='emitter', pos=np.zeros(3), parent=0, tail=(0, 2, 0))]
+    bones += [dict(name='p%03d' % k, name_en='particle %d' % k, pos=np.zeros(3), parent=1, tail=(0, 0.5, 0)) for k in range(n)]
+    prm0 = sims[0]['prm'][0] if n else np.ones(4)
+    col = np.clip(prm0[:3] if P['color_in'] != 0 else np.ones(3), 0, 1)
+    A0 = max(float(prm0[3]), 1e-6)
+    nq = len(ribbons) * 6
+    mats = [dict(name='s%03d' % g, name_en='segment %d' % g, diffuse=(0, 0, 0, A0), ambient=tuple(col), flags=0x01,
+                 tex=0 if tex_rel else -1, memo='baked JPA ribbon segment p%03d-p%03d (%s_baked.vmd + %s_baked_morph.vmd)' % (
+                     a_, b_, name, name), nidx=nq) for g, (a_, b_) in enumerate(segments)]
+    vstep = float(P.get('sscale', (1, 1))[1]) if P['scroll'] else 1.0   # v 0..1 through the texture matrix
+    morphs = []
+    for k in range(n):
+        vs_ = [i for i in range(V) if vb[i] == 2 + k]
+        if aniso:
+            morphs.append(dict(type=1, name='p%03d_sx' % k, name_en='particle %d size x' % k, panel=4,
+                               offsets=[(i, off[i][1]) for i in vs_ if off[i][0] == 0]))
+            morphs.append(dict(type=1, name='p%03d_sy' % k, name_en='particle %d size y' % k, panel=4,
+                               offsets=[(i, off[i][1]) for i in vs_ if off[i][0] == 1]))
+        else:
+            morphs.append(dict(type=1, name='p%03d_size' % k, name_en='particle %d size' % k, panel=4,
+                               offsets=[(i, off[i][1]) for i in vs_]))
+        morphs.append(dict(type=3, name='p%03d_v' % k, name_en='particle %d ribbon v' % k, panel=4,
+                           offsets=[(i, (0, vstep, 0, 0)) for i in vs_]))
+    for g in range(len(segments)):
+        morphs.append(dict(type=8, name='s%03d_hide' % g, name_en='segment %d hide' % g, panel=4, materials=[g],
+                           diffuse_mul=(1, 1, 1, 0)))
+    model = dict(name=name + '_baked',
+                 comment='JParticle effect %s baked by jpa2pmx --bake: %s ribbon through %d particles, %d frames. Load '
+                         '%s_baked.vmd and %s_baked_morph.vmd. Move the "emitter" bone to place it.' % (
+                             P['src'], 'crossed' if P['stripe_cross'] else 'one', n, frames, name, name),
+                 verts=dict(pos=np.array(pos), nrm=np.array(nrm), uv=np.array(uv),
+                            add=[np.array(a1), np.array(a2), np.array(a3), np.array(a4)], bone=np.array(vb)),
+                 n_adduv=4, faces=np.array(faces), materials=mats, bones=bones, morphs=morphs,
+                 frames=[('Particles', 'Particles', [1] + list(range(2, 2 + n)))], textures=[tex_rel] if tex_rel else [])
+    pmx_path = os.path.join(d, name + '_baked.pmx')
+    write_pmx(pmx_path, model)
+
+    frames_R = [stripe_frame(P, rnd, s) for s in sims]
+    bone_keys = []
+    for k in range(n):
+        ch = np.zeros((frames, 7))
+        prev = int(np.argmax(alive[:, k])) if alive[:, k].any() else 0
+        for f in range(frames):
+            if alive[f, k]:
+                prev = f
+            ch[f] = [*sims[prev]['center'][k], *_quat_from_matrix(frames_R[prev][k])]
+        for f in range(1, frames):                      # keep quaternion signs continuous for MMD's slerp
+            if np.dot(ch[f, 3:], ch[f - 1, 3:]) < 0:
+                ch[f, 3:] *= -1
+        for f in _thin(ch, 1e-4):
+            bone_keys.append(('p%03d' % k, f, tuple(ch[f, :3]), tuple(ch[f, 3:])))
+    morph_keys = []
+    for k in range(n):
+        series = ([('p%03d_sx' % k, half[:, k, 0] / HX), ('p%03d_sy' % k, half[:, k, 1] / HY)] if aniso
+                  else [('p%03d_size' % k, half[:, k, 0] / HX)])
+        for nm, w in series:
+            w = np.clip(w, 0, 1)
+            for f in _thin(w[:, None], 1e-4):
+                morph_keys.append((nm, f, float(w[f])))
+        w = vw[:, k]                                    # steps at every spawn: a key on both sides of each step
+        keep = {0, frames - 1}
+        for f in range(1, frames):
+            if abs(w[f] - w[f - 1]) > 1e-9:
+                keep |= {f - 1, f}
+        for f in sorted(keep):
+            morph_keys.append(('p%03d_v' % k, f, float(w[f])))
+    for g, (a_, b_) in enumerate(segments):
+        hid = ~(alive[:, a_] & alive[:, b_]) | np.array([c < 2 for _, c in ranks])
+        w = hid.astype(float)
+        keep = {0, frames - 1}
+        for f in range(1, frames):
+            if w[f] != w[f - 1]:
+                keep |= {f - 1, f}
+        for f in sorted(keep):
+            morph_keys.append(('s%03d_hide' % g, f, float(w[f])))
+    _write_vmd(os.path.join(d, name + '_baked.vmd'), name + '_baked', bone_keys, [])
+    _write_vmd(os.path.join(d, name + '_baked_morph.vmd'), name + '_baked', [], morph_keys)
+    return dict(pmx=pmx_path, particles=n, frames=frames, morphs=len(morphs), bone_keys=len(bone_keys), scroll_pp=False,
+                morph_keys=len(morph_keys), quads=len(ribbons), HX=HX, HY=HY, A0=A0, fades=False, aniso=aniso, scroll=[],
+                sims=sims, alive=alive, segments=segments, vw=vw, frames_R=frames_R, stripe=True)
+
+
+def bake(P, rnd, d, name, frames, tex_rel, write_pmx, notes, segments=None):
     """P: numeric emitter parameters (jpa2pmx), rnd: per-particle randoms (n x 8) shared with the .fx.
     Writes <name>_baked.pmx / _baked.vmd / _baked_morph.vmd into d. Returns a summary dict."""
+    if P.get('stripe'):
+        if P['scroll']:
+            notes.append('baked: no texture scroll on the ribbon (plain MMD; the .fx scrolls it)')
+        return bake_stripe(P, rnd, d, name, frames, tex_rel, write_pmx, notes, segments)
     n = P['n']
     sims = [simulate(P, rnd, f) for f in range(frames)]
     alive = np.array([s['alive'] for s in sims])                       # F x n
@@ -257,7 +437,7 @@ def bake(P, rnd, d, name, frames, tex_rel, write_pmx, notes):
             for (u, v) in corners:
                 cx = u * 2.0 if axial else u * 2.0 - 1.0
                 cy = v * 2.0 - 1.0
-                pos.append(np.zeros(3)); nrm.append(np.cross(ex, ey)); uv.append(np.array([u, v]) * tiling)
+                pos.append(np.zeros(3)); nrm.append(np.cross(ex, ey)); uv.append(_texmtx(P, np.array([u, v]) * tiling))
                 a1.append([k, rnd[k, 0], rnd[k, 1], rnd[k, 2]]); a2.append([1, 1, 1, 1])
                 a3.append([rnd[k, 3], rnd[k, 4], rnd[k, 5], rnd[k, 6]]); a4.append([qi, u, v, 1.0])
                 vb.append(2 + k)
@@ -292,10 +472,10 @@ def bake(P, rnd, d, name, frames, tex_rel, write_pmx, notes):
             vs_ = [i for i in range(V) if vb[i] == 2 + k]
             for ax in scroll:
                 morphs.append(dict(type=3, name='p%03d_s%s' % (k, 'uv'[ax]), name_en='particle %d scroll %s' % (k, 'uv'[ax]),
-                                   panel=4, offsets=[(i, (1.0, 0, 0, 0) if ax == 0 else (0, 1.0, 0, 0)) for i in vs_]))
+                                   panel=4, offsets=[(i, (-1.0, 0, 0, 0) if ax == 0 else (0, -1.0, 0, 0)) for i in vs_]))
     for ax in ([] if scroll_pp else scroll):
         morphs.append(dict(type=3, name='uv_scroll_' + 'uv'[ax], name_en='uv scroll ' + 'uv'[ax], panel=4,
-                           offsets=[(i, (1.0, 0, 0, 0) if ax == 0 else (0, 1.0, 0, 0)) for i in range(V)]))
+                           offsets=[(i, (-1.0, 0, 0, 0) if ax == 0 else (0, -1.0, 0, 0)) for i in range(V)]))
     frames_disp = [('Particles', 'Particles', [1] + list(range(2, 2 + n)))]
     model = dict(name=name + '_baked',
                  comment='JParticle effect %s baked by jpa2pmx --bake: %d particles, %d frames. Load %s_baked.vmd and '
@@ -341,13 +521,13 @@ def bake(P, rnd, d, name, frames, tex_rel, write_pmx, notes):
         ages = np.array([s['age'] for s in sims])                        # F x n
         for k in range(n):
             for ax in scroll:
-                w = np.where(alive[:, k], np.mod(np.clip(ages[:, k], 0, None) * P['inc'][ax], 1.0), 0.0)
+                w = np.where(alive[:, k], np.mod(np.clip(ages[:, k], 0, None) * P['inc'][ax] * P.get('sscale', (1, 1))[ax], 1.0), 0.0)
                 nm = 'p%03d_s%s' % (k, 'uv'[ax])
                 # a key every frame where the value wraps or the particle (re)spawns; linear runs are thinned
                 for f in _thin_wrapped(w, alive[:, k]):
                     morph_keys.append((nm, f, float(w[f])))
     for ax in ([] if scroll_pp else scroll):   # whole-texture scroll by timeline frame
-        w = np.mod(np.arange(frames) * P['inc'][ax], 1.0)
+        w = np.mod(np.arange(frames) * P['inc'][ax] * P.get('sscale', (1, 1))[ax], 1.0)
         for f in range(frames):
             morph_keys.append(('uv_scroll_' + 'uv'[ax], f, float(w[f])))
     _write_vmd(os.path.join(d, name + '_baked.vmd'), name + '_baked', bone_keys, [])

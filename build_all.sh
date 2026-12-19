@@ -19,7 +19,7 @@ for b in wave flagmonte flagredsun flagwhite; do
   src=$(f "$b.bti"); [ -z "$src" ] && continue
   mkdir -p /tmp/bti_build && cp "$src" /tmp/bti_build/$b.bti
   python3 "$T/bti2png.py" /tmp/bti_build/$b.bti -o "$OUT/bti"
-  if [ $b = wave ]; then python3 "$T/bti2pmx.py" /tmp/bti_build/$b.bti -o "$OUT/bti_pmx" --mode plane --width 200 --segments 1
+  if [ $b = wave ]; then python3 "$T/wave2pmx.py" /tmp/bti_build/$b.bti "$OUT/bti_pmx"      # TMapObjWave grid + shader
   else python3 "$T/bti2pmx.py" /tmp/bti_build/$b.bti -o "$OUT/bti_pmx"; fi
 done
 for e in democannon_a democannon_b democannon_c democannon_d democannon_e ms_pinna_funsui; do

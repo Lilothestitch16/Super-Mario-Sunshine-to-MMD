@@ -24,7 +24,8 @@ ST_Z = ['NEVER', 'LESS', 'LESSEQUAL', 'EQUAL', 'NOTEQUAL', 'GREATEREQUAL', 'GREA
 # colorInSelect -> TEV d + lerp(a, b, c) with C0 = prm colour, C1 = env colour
 COLOR_IN = {0: 'tex.rgb', 1: 'prm.rgb * tex.rgb', 2: 'lerp(prm.rgb, 1.0, tex.rgb)', 3: 'lerp(env.rgb, prm.rgb, tex.rgb)',
             4: 'tex.rgb * prm.rgb + env.rgb', 5: 'prm.rgb'}
-AXIAL_SHAPES = {1, 3, 4, 5, 6}        # Line, Direction(Cross), Stripe(Cross): stretched along velocity
+AXIAL_SHAPES = {1, 3, 4}              # Line, Direction(Cross): quads stretched along the velocity
+STRIPE_SHAPES = {5, 6}                # Stripe(Cross): one ribbon (two crossed) through all live particles
 
 
 def f(v): return ('%.6g' % v)
@@ -65,6 +66,43 @@ def particle_budget(b):
     return max(1, int(math.ceil(n))), per_frame
 
 
+def _decode_bti(data, bt):
+    pal = gxtex.read_palette(data, bt['pal_off'], bt['pal_fmt'], bt['pal_cnt']) if bt['fmt'] in (8, 9, 10) else None
+    return gxtex.decode(data, bt['data_off'], bt['fmt'], bt['w'], bt['h'], pal).astype(np.float32)
+
+
+def stripe_segments(n, continuous):
+    """ribbon segments between consecutively created particle slots (a continuous emitter reuses slot 0 after n-1)"""
+    return [(k, (k + 1) % n) for k in range(n if continuous and n > 2 else n - 1)]
+
+
+def tex_mtx(uvc, tiling, sscale, strans, shift=(0.0, 0.0)):
+    """JPADrawExecSetTexMtx without rotation: uv' = T/2 + S (uv - T/2 - (static trans + scroll))"""
+    T = np.asarray(tiling, float) * 0.5
+    return T + np.asarray(sscale, float) * (np.asarray(uvc, float) - T - np.asarray(strans, float) - np.asarray(shift, float))
+
+
+def composite_mask(data, main_bt, mask_bt, mainuv, path):
+    """main texture (wrapped, at mainuv(mask uv), as the .fx at time 0) x mask texture (clamped, at the mask uv)."""
+    main, mask = _decode_bti(data, main_bt), _decode_bti(data, mask_bt)
+    w = max(main.shape[1], mask.shape[1]); h = max(main.shape[0], mask.shape[0])
+    u = (np.arange(w) + 0.5) / w; v = (np.arange(h) + 0.5) / h
+
+    def sample(img, uu, vv, wrap):
+        ih, iw = img.shape[:2]
+        x = uu * iw - 0.5; y = vv * ih - 0.5
+        x0 = np.floor(x).astype(int); y0 = np.floor(y).astype(int); fx = (x - x0)[None, :, None]; fy = (y - y0)[:, None, None]
+        def ix(a, n): return np.mod(a, n) if wrap else np.clip(a, 0, n - 1)
+        xa, xb, ya, yb = ix(x0, iw), ix(x0 + 1, iw), ix(y0, ih), ix(y0 + 1, ih)
+        top = img[ya][:, xa] * (1 - fx) + img[ya][:, xb] * fx
+        bot = img[yb][:, xa] * (1 - fx) + img[yb][:, xb] * fx
+        return top * (1 - fy) + bot * fy
+    mu = mainuv(np.stack([u, np.full_like(u, 0.5)], -1))[:, 0]; mv = mainuv(np.stack([np.full_like(v, 0.5), v], -1))[:, 1]
+    out = sample(main, mu, mv, True) * sample(mask, u, v, False) / 255.0
+    dds.rgba_to_dds(path, np.clip(out + 0.5, 0, 255).astype(np.uint8))
+    return os.path.basename(path)
+
+
 def convert(path, outdir, scale=0.125, max_particles=1024, bake=False, bake_frames=None):
     r = jpa.parse(path)
     import re
@@ -85,6 +123,24 @@ def convert(path, outdir, scale=0.125, max_particles=1024, bake=False, bake_fram
     second = None
     if r['etx'] and r['etx']['second_tex'] >= 0 and r['etx']['second_tex'] < len(tex_files):
         second = tex_files[r['etx']['second_tex']]
+    # Plain MMD materials hold one texture. The game multiplies the main texture by the ETX1 second texture
+    # (a mask: TEV stage 1, colour x TEXC, alpha x TEXA), so the PMX materials get the product of the two; the
+    # .fx still samples both separately (the mask stays put while the main texture scrolls).
+    stripe = s['shape'] in STRIPE_SHAPES
+    tiling = s['tiling'] if all(s['tiling']) else (1.0, 1.0)
+    sscale, strans = (s['tex_static_scale'], s['tex_static_trans']) if s['tex_scroll'] else ((1.0, 1.0), (0.0, 0.0))
+    if s['tex_scroll'] and abs(s['tex_scroll_rot']) > 1e-9:
+        notes.append('texture scroll rotation not emulated')
+    uv_tiling = (1.0, 1.0) if stripe else tiling          # stripes draw u 0..1 across, v 0..1 along (no tiling)
+
+    def mainuv(c):                                         # mask uv (= vertex uv) -> main texture uv at time 0
+        uvc = np.asarray(c, float) * np.asarray(uv_tiling)
+        return tex_mtx(uvc, tiling, sscale, strans) if s['tex_scroll'] else uvc
+    pmx_tex = main_tex
+    if main_tex and second:
+        pmx_tex = (composite_mask(r['data'], main_tex[1], second[1], mainuv, os.path.join(d, 'tex', name + '_masked.dds')), None)
+        notes.append('PMX material texture %s = %s x mask %s (MMD draws one texture; the .fx samples both)' % (
+            pmx_tex[0], main_tex[0], second[0]))
     if r['etx'] and r['etx']['ind_mode']:
         notes.append('ETX1 indirect distortion not emulated')
     if s['tex_idx_anim']:
@@ -105,26 +161,45 @@ def convert(path, outdir, scale=0.125, max_particles=1024, bake=False, bake_fram
     rng = np.random.default_rng(zlib.crc32(name.encode()))   # fixed per effect: the .fx and a baked VMD agree
     rnd = rng.random((n, 8))
 
-    # ---- geometry: 4 verts per particle, all at the emitter origin
-    corners = np.array([[0, 0], [1, 0], [0, 1], [1, 1]], float)
-    V = n * 4
-    pos = np.zeros((V, 3)); nrm = np.tile([0, 0, -1.0], (V, 1))
-    uv = np.tile(corners, (n, 1))
-    idx = np.repeat(np.arange(n), 4)
-    add1 = np.column_stack([idx, rnd[idx, 0], rnd[idx, 1], rnd[idx, 2]])
-    add2 = np.ones((V, 4))
-    add3 = np.column_stack([rnd[idx, 3], rnd[idx, 4], rnd[idx, 5], rnd[idx, 6]])
-    faces = []
-    for p in range(n):
-        a = p * 4; faces += [a, a + 1, a + 2, a + 1, a + 3, a + 2]
+    if stripe:
+        # ---- geometry: per ribbon segment (slot s -> the next-created slot), 2 ribbons x 2 ends x 2 sides
+        segs = stripe_segments(n, b['max_frame'] <= 0)
+        sv = []
+        for sg, (a_, b_) in enumerate(segs):
+            for rib in (0, 1):
+                for end, (me, other) in enumerate(((a_, b_), (b_, a_))):
+                    for u in (0, 1):
+                        sv.append((me, other, u, rib))
+        sv = np.array(sv, float); V = len(sv); idx = sv[:, 0].astype(int); oth = sv[:, 1].astype(int)
+        pos = np.zeros((V, 3)); nrm = np.tile([0, 0, -1.0], (V, 1))
+        uv = np.column_stack([sv[:, 2], np.zeros(V)])
+        add1 = np.column_stack([idx, rnd[idx, 0], rnd[idx, 1], rnd[idx, 2]])
+        add2 = np.column_stack([oth, rnd[oth, 0], sv[:, 2], sv[:, 3]])     # (other end slot, its life random, u, ribbon)
+        add3 = np.column_stack([rnd[idx, 3], rnd[idx, 4], rnd[idx, 5], rnd[idx, 6]])
+        faces = []
+        for a in range(0, V, 4):
+            faces += [a, a + 1, a + 2, a + 1, a + 3, a + 2]
+    else:
+        # ---- geometry: 4 verts per particle, all at the emitter origin
+        corners = np.array([[0, 0], [1, 0], [0, 1], [1, 1]], float)
+        V = n * 4
+        pos = np.zeros((V, 3)); nrm = np.tile([0, 0, -1.0], (V, 1))
+        uv = np.tile(corners, (n, 1))
+        idx = np.repeat(np.arange(n), 4)
+        add1 = np.column_stack([idx, rnd[idx, 0], rnd[idx, 1], rnd[idx, 2]])
+        add2 = np.ones((V, 4))
+        add3 = np.column_stack([rnd[idx, 3], rnd[idx, 4], rnd[idx, 5], rnd[idx, 6]])
+        faces = []
+        for p in range(n):
+            a = p * 4; faces += [a, a + 1, a + 2, a + 1, a + 3, a + 2]
     bones = [dict(name='センター', name_en='center', pos=np.zeros(3), parent=-1),
              dict(name='emitter', name_en='emitter', pos=np.zeros(3), parent=0, tail=(0, 2, 0))]
-    mat = dict(name=name, name_en=name, diffuse=(1, 1, 1, 1), ambient=(0, 0, 0), flags=0x01, tex=0 if main_tex else -1,
+    mat = dict(name=name, name_en=name, diffuse=(1, 1, 1, 1), ambient=(0, 0, 0), flags=0x01, tex=0 if pmx_tex else -1,
                memo='JPA particle carrier: %d particles; requires %s.fx (MME)' % (n, name), nidx=len(faces))
     model = dict(name=name, comment='JParticle effect %s converted by jpa2pmx (%d particles). Move the "emitter" bone to place it.' % (
                  os.path.basename(path), n), verts=dict(pos=pos, nrm=nrm, uv=uv, add=[add1, add2, add3, np.zeros((V, 4))], bone=np.ones(V, int)),
                  n_adduv=4, faces=np.array(faces), materials=[mat], bones=bones,
-                 textures=['tex\\' + main_tex[0]] if main_tex else [])
+                 textures=['tex\\' + pmx_tex[0]] if pmx_tex else [])
     write_pmx(os.path.join(d, name + '.pmx'), model)
 
     # ---- fields -> constant acceleration / constant velocity / random drift
@@ -158,6 +233,13 @@ def convert(path, outdir, scale=0.125, max_particles=1024, bake=False, bake_fram
     cx, sx, cy, sy, cz, sz = math.cos(em_rot[0]), math.sin(em_rot[0]), math.cos(em_rot[1]), math.sin(em_rot[1]), math.cos(em_rot[2]), math.sin(em_rot[2])
     Rm = np.array([[cz, -sz, 0], [sz, cz, 0], [0, 0, 1]]) @ np.array([[cy, 0, sy], [0, 1, 0], [-sy, 0, cy]]) @ np.array([[1, 0, 0], [0, cx, -sx], [0, sx, cx]])
     shape_axial = s['shape'] in AXIAL_SHAPES
+    if stripe:
+        notes.append('%s: ribbon through the live particles in creation order (v 0 = newest .. 1 = oldest), texture '
+                     'scroll on the emitter clock' % jpa.SHAPE_NAMES[s['shape']])
+        if s['dir_type'] != 0:
+            notes.append('stripe direction type %d drawn along the velocity' % s['dir_type'])
+        if b['life_time_rndm'] > 0:
+            notes.append('stripe with random life: a particle that dies before an older one leaves a gap in the ribbon')
     blend_mode, bsrc, bdst = s['blend']
     acmp0, aref0, aop, acmp1, aref1 = s['alpha_cmp']
     ztest, zcmp, zwrite = s['z']
@@ -188,8 +270,10 @@ def convert(path, outdir, scale=0.125, max_particles=1024, bake=False, bake_fram
         units=f(scale), loop_len=loop_len,
         tex=main_tex[0] if main_tex else '', wrap='WRAP' if (main_tex and main_tex[1]['wrap_s']) else 'CLAMP',
         has_tex=1 if main_tex else 0, second=second[0] if second else '', has_second=1 if second else 0,
-        tiling=fv(s['tiling']) if all(s['tiling']) else 'float2(1, 1)',
+        tiling=fv(tiling), tex_mtx=1 if s['tex_scroll'] else 0, tscale=fv(sscale), strans=fv(strans),
         scroll=fv(s['tex_inc_trans']) if s['tex_scroll'] else 'float2(0, 0)',
+        stripe=1 if stripe else 0, stripe_cross=1 if s['shape'] == 6 else 0, dir_vel=1 if s['dir_type'] == 0 else 0,
+        life_at=('Key_LIFE(t)' if 'LIFE' in keyed else 'LIFE'),
         keyfuncs='\n'.join(key_hlsl('Key_' + t, *keyed[t]) for t in sorted(keyed)),
         keyblock='\n'.join('    float K_%s = %s;' % (t, ('Key_%s(tEmit)' % t) if t in keyed else t)
                             for t in ('VSIZE', 'VSWEEP', 'VMINRAD', 'LIFE', 'OMNI', 'AXIS', 'VDIR', 'SPREAD')),
@@ -223,23 +307,33 @@ def convert(path, outdir, scale=0.125, max_particles=1024, bake=False, bake_fram
                   a_in=esp['alpha_in'], a_base=esp['alpha_base'], a_out=esp['alpha_out'],
                   s_en=esp['scale_enable'], s_in_t=esp['scale_in_timing'], s_out_t=esp['scale_out_timing'],
                   s_in=esp['scale_in'], s_out=esp['scale_out'], units=scale, loop_len=loop_len,
-                  tiling=s['tiling'] if all(s['tiling']) else (1.0, 1.0),
-                  scroll=s['tex_scroll'], inc=s['tex_inc_trans'])
+                  tiling=uv_tiling, mtx_tiling=tiling, sscale=sscale, strans=strans,
+                  scroll=s['tex_scroll'], inc=s['tex_inc_trans'],
+                  stripe=stripe, stripe_cross=s['shape'] == 6, r_en=esp['rot_enable'], r_angle=esp['rot_angle'],
+                  r_angle_rndm=esp['rot_angle_rndm'], r_speed=esp['rot_speed'], r_speed_rndm=esp['rot_speed_rndm'])
         frames = bake_frames or (loop_len if b['max_frame'] > 0 else 300)
-        if esp['rot_enable'] and not shape_axial:
+        if esp['rot_enable'] and not shape_axial and not stripe:
             notes.append('baked: particle spin is drawn by the .fx only (crossed quads have no screen plane)')
         if blend_mode == 1 and bdst == 1:
             notes.append('baked: additive blending needs the .fx; plain MMD draws the baked quads alpha-blended')
         if has_ramp:
             notes.append('baked: plain MMD uses the first colour of the colour ramp (its alpha is in the fade keys)')
-        baked = jpa_bake.bake(BP, rnd, d, name, frames, 'tex\\' + main_tex[0] if main_tex else None, write_pmx, notes)
+        if pmx_tex is not main_tex:
+            BP['tiling'] = (1.0, 1.0)        # the tiling and the texture matrix are in the masked texture
+            BP['sscale'], BP['strans'], BP['mtx_tiling'] = (1.0, 1.0), (0.0, 0.0), (1.0, 1.0)
+            if BP['scroll']:
+                BP['scroll'] = False
+                notes.append('baked: no texture scroll (the masked texture would slide the mask with it; the .fx scrolls)')
+        baked = jpa_bake.bake(BP, rnd, d, name, frames, 'tex\\' + pmx_tex[0] if pmx_tex else None, write_pmx, notes,
+                              stripe_segments(n, b['max_frame'] <= 0) if stripe else None)
         write_emd(os.path.join(d, name + '_baked.emd'), name + '.fx')
     print('%s: %s %d particles, %s, texture %s%s -> %s' % (
         os.path.basename(path), jpa.SHAPE_NAMES[s['shape']], n, 'continuous' if b['max_frame'] <= 0 else 'burst',
-        main_tex[0] if main_tex else '-', ' + ramp' if has_ramp else '', os.path.join(d, name + '.pmx')))
+        pmx_tex[0] if pmx_tex else '-', ' + ramp' if has_ramp else '', os.path.join(d, name + '.pmx')))
     if baked:
-        print('   baked: %d particles x %d crossed quads, %d frames -> %s_baked.pmx (%d morphs), %s_baked.vmd (%d bone keys), '
-              '%s_baked_morph.vmd (%d morph keys)' % (baked['particles'], baked['quads'], baked['frames'], name, baked['morphs'],
+        print('   baked: %d particles x %d %s, %d frames -> %s_baked.pmx (%d morphs), %s_baked.vmd (%d bone keys), '
+              '%s_baked_morph.vmd (%d morph keys)' % (baked['particles'], baked['quads'],
+                                                     'ribbon(s)' if baked.get('stripe') else 'crossed quads', baked['frames'], name, baked['morphs'],
                                                      name, baked['bone_keys'], name, baked['morph_keys']))
     for x in notes:
         print('   note:', x)
@@ -274,6 +368,7 @@ FX_TEMPLATE = r'''// %(name)s.fx - JParticle emitter %(src)s, generated by jpa2p
 %(notes)s
 // Vertex layout (4 AddUV slots like every converted PMX; particle carriers reuse them for particle data):
 // UV = quad corner, AddUV1 = (particle index, rnd0, rnd1, rnd2), AddUV2 = white, AddUV3 = (rnd3..rnd6), AddUV4 = 0
+// Stripe shapes: 8 vertices per ribbon segment, AddUV2 = (slot at the segment's other end, its rnd0, u, ribbon 0/1)
 // On <name>_baked.pmx (jpa2pmx --bake) AddUV4 = (crossed-quad slot, corner u, corner v, 1): the effect draws slot 0
 // only, as one camera-facing quad, and ignores the baked bones/morphs (its own fade replaces the fade morphs).
 // The emitter follows the PMX bone "emitter". Time follows the MMD timeline (30 game frames per second).
@@ -314,7 +409,10 @@ static const float  S_IN_T = %(s_in_t)s, S_OUT_T = %(s_out_t)s;
 static const float2 S_IN = %(s_in)s, S_OUT = %(s_out)s;
 static const float  R_ANGLE = %(r_angle)s, R_SPEED = %(r_speed)s, R_ANGLE_RNDM = %(r_angle_rndm)s, R_SPEED_RNDM = %(r_speed_rndm)s;
 static const float2 TILING = %(tiling)s;
-static const float2 SCROLL = %(scroll)s;          // BSP1 texture scroll per frame of particle age (0 = none)
+static const float2 SCROLL = %(scroll)s;          // BSP1 texture scroll per frame (particle age; stripes: emitter clock)
+static const bool   TEX_MTX = %(tex_mtx)d;               // texture matrix on (JPADrawExecSetTexMtx)
+static const float2 TSCALE = %(tscale)s, STRANS = %(strans)s;   // its static scale / translation
+static const bool   STRIPE = %(stripe)d, STRIPE_CROSS = %(stripe_cross)d, DIR_VEL = %(dir_vel)d;
 static const float  AREF0 = %(aref0)d, AREF1 = %(aref1)d;
 
 #if %(has_tex)d
@@ -353,6 +451,36 @@ float3 Integrate(float3 v0, float3 a, float d, float t)
     return (a / k) * t + (v0 - a / k) * (1 - e) / k;
 }
 
+// spawn frame and age of particle slot i at emitter frame `frame` (age < 0: not spawned yet)
+float AgeOf(float i, float frame)
+{
+    float spawn = START + ((PER_FRAME >= 1) ? floor(i / PER_FRAME) : i / max(PER_FRAME, 1e-4));
+    float age = frame - spawn;
+    if (CONTINUOUS) {
+        float period = N / max(PER_FRAME, 1e-4);
+        age = (frame >= spawn) ? fmod(frame - spawn, period) : -1;
+    }
+    return age;
+}
+
+float LifeAt(float t) { return %(life_at)s; }
+
+// particles emitted up to emitter frame t (stripe ranks)
+float EmitCount(float t)
+{
+    if (t < START) return 0;
+    float c = (PER_FRAME >= 1) ? ceil((floor(t - START) + 1) * PER_FRAME - 1e-3) : floor((t - START) * PER_FRAME + 1e-3) + 1;
+    return CONTINUOUS ? c : min(c, N);
+}
+
+// JPADrawExecSetTexMtx (no rotation): uv' = T/2 + S (uv - T/2 - (static trans + scroll x tick))
+float2 TexMtx(float2 uv, float tick)
+{
+    if (!TEX_MTX) return uv;
+    float2 h = TILING * 0.5;
+    return h + TSCALE * (uv - h - (STRANS + SCROLL * tick));
+}
+
 float Timing(float p, float tin, float tout, float vin, float vbase, float vout)
 {
     if (p < tin)  return lerp(vin, vbase, p / max(tin, 1e-4));
@@ -373,18 +501,24 @@ VS_OUT VS(VS_IN In)
     // ---- spawn time and age (game frames)
     float frame = (Time * 30.0 - StartFrame) * SpeedScale;
     if (LoopLength > 0 && !CONTINUOUS) frame = fmod(max(frame, 0), LoopLength);
-    float spawn = START + ((PER_FRAME >= 1) ? floor(i / PER_FRAME) : i / max(PER_FRAME, 1e-4));
-    float age = frame - spawn;
-    if (CONTINUOUS) {
-        float period = N / max(PER_FRAME, 1e-4);
-        age = (frame >= spawn) ? fmod(frame - spawn, period) : -1;
-    }
+    float age = AgeOf(i, frame);
     // ---- emitter key animation (KFA1): read on the emitter clock at this particle's spawn
     float tEmit = frame - age;
 %(keyblock)s
     float life = K_LIFE * (1 - LIFE_RNDM * r0.x);
     if (age < 0 || age >= life) { Out.Pos = float4(0, 0, 0, 0); return Out; }
     float p = age / life;
+    float rank = 0, elems = 0;
+    if (STRIPE) {
+        // a ribbon segment is drawn while the particles at both its ends live; v = rank / (live count - 1)
+        float j = In.Add2.x, ageJ = AgeOf(j, frame);
+        float lifeJ = LifeAt(frame - ageJ) * (1 - LIFE_RNDM * In.Add2.y);
+        if (ageJ < 0 || ageJ >= lifeJ || (STRIPE_CROSS == 0 && In.Add2.w > 0.5)) { Out.Pos = float4(0, 0, 0, 0); return Out; }
+        float after = (PER_FRAME >= 1) ? ceil((floor(i / PER_FRAME) + 1) * PER_FRAME - 1e-3) - 1 - i : 0;
+        rank = EmitCount(frame) - EmitCount(frame - age) + after;
+        elems = EmitCount(frame) - EmitCount(frame - LifeAt(frame));
+        if (elems < 2) { Out.Pos = float4(0, 0, 0, 0); return Out; }
+    }
 
     // ---- emitter volume (game units, emitter space)
     float3 pos = 0, odir = RandDir(r0.y, r0.z);
@@ -423,6 +557,33 @@ VS_OUT VS(VS_IN In)
     float2 scl = 1;
     if (S_EN) scl = float2(Timing(p, S_IN_T, S_OUT_T, S_IN.x, 1, S_OUT.x), Timing(p, S_IN_T, S_OUT_T, S_IN.y, 1, S_OUT.y));
     float2 halfSize = BASE_SIZE * scl * 25.0 * UNITS * SizeScale;
+    float4 prm = PRM, env = ENV;
+    float tick = STRIPE ? frame : age;                 // stripes animate texture and colour on the emitter clock
+#if %(has_ramp)d
+    float u = (min(tick, RAMP_LEN) + 0.5) / (RAMP_LEN + 1);
+    prm = tex2Dlod(RampSamp, float4(u, 0.25, 0, 0));
+    env = tex2Dlod(RampSamp, float4(u, 0.75, 0, 0));
+#endif
+    if (A_EN && !STRIPE) prm.a *= Timing(p, A_IN_T, A_OUT_T, A_IN, A_BASE, A_OUT);
+    Out.Prm = prm; Out.Env = env;
+
+    if (STRIPE) {
+        // JPADrawExecStripe(Cross): frame X = side, Y = direction, Z = up carried from the emitter's Y axis
+        float3 dirG = (length(lvel) > 1e-6) ? normalize(lvel) : float3(0, 1, 0);
+        float3 side = cross(mul(EROT, float3(0, 1, 0)), dirG);
+        side = (length(side) > 1e-6) ? normalize(side) : (STRIPE_CROSS ? float3(0, 1, 0) : float3(1, 0, 0));
+        float3 upG = normalize(cross(dirG, side));
+        float a = R_EN ? R_ANGLE + R_ANGLE_RNDM * r0.y + (R_SPEED * (1 + R_SPEED_RNDM * (r0.z * 2 - 1))) * age : 0;
+        float sa = sin(a), ca = cos(a), su = In.Add2.z, v = rank / (elems - 1);
+        float3 o = (In.Add2.w < 0.5) ? (su < 0.5 ? -1 : 1) * halfSize.x * (ca * side + sa * upG)
+                                     : (su < 0.5 ? 1 : -1) * halfSize.y * (-sa * side + ca * upG);
+        float3 wpos = center + mul(float3(o.x, o.y, -o.z), (float3x3)EmitterMatrix);
+        Out.Pos = mul(float4(wpos, 1), ViewProjMatrix);
+        Out.Tex = TexMtx(float2(su, v), frame);
+        Out.Tex2 = float2(su, v);
+        return Out;
+    }
+
     float2 c = corner * 2 - 1;
     float3 right = ViewMatrixInverse[0].xyz, up = ViewMatrixInverse[1].xyz;
     if (Y_BILLBOARD) up = float3(0, 1, 0);
@@ -440,18 +601,8 @@ VS_OUT VS(VS_IN In)
     }
     float3 wpos = center + right * c.x * halfSize.x + up * c.y * halfSize.y;
     Out.Pos = mul(float4(wpos, 1), ViewProjMatrix);
-    Out.Tex = corner * TILING + SCROLL * age;        // BSP1 texture scroll: + incTrans per frame of particle age
+    Out.Tex = TexMtx(corner * TILING, age);          // BSP1 texture matrix, scrolled by the particle's age
     Out.Tex2 = corner;                                // the mask (second texture) doesn't scroll
-
-    // ---- colours
-    float4 prm = PRM, env = ENV;
-#if %(has_ramp)d
-    float u = (min(age, RAMP_LEN) + 0.5) / (RAMP_LEN + 1);
-    prm = tex2Dlod(RampSamp, float4(u, 0.25, 0, 0));
-    env = tex2Dlod(RampSamp, float4(u, 0.75, 0, 0));
-#endif
-    if (A_EN) prm.a *= Timing(p, A_IN_T, A_OUT_T, A_IN, A_BASE, A_OUT);
-    Out.Prm = prm; Out.Env = env;
     return Out;
 }
 

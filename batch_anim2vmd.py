@@ -77,13 +77,18 @@ def model_index(models):
     return idx
 
 
+# animations the game plays on models of another name (decomp: MoveBG/MapObjInit.cpp billboard_sun/_dolphin_anim_data)
+SHARED_ANIMS = {'billboardrot': ['billboardsun', 'billboarddol'],
+                'billboardrotrev': ['billboardsun', 'billboarddol']}
+
+
 def pick_models(anim_path, idx, forced=None):
     """model paths for an animation, best first: longest matching name, then same folder, then closest folder"""
     if forced:
         return [forced]
     here = os.path.abspath(os.path.dirname(anim_path))
     out = []
-    for name in candidates(stem_of(anim_path)):
+    for name in candidates(stem_of(anim_path)) + SHARED_ANIMS.get(stem_of(anim_path).lower(), []):
         hits = sorted(idx.get(name, []), key=lambda p: (os.path.abspath(os.path.dirname(p)) != here,
                                                         len(os.path.relpath(os.path.dirname(os.path.abspath(p)), here)), p))
         out += [h for h in hits if h not in out]
@@ -127,6 +132,16 @@ def convert_bck(bck, models, outdir, rel, scale, with_pmx, log):
         if len(bmd.joints) == nj:
             model = m; break
         tried.append('%s (%d joints)' % (os.path.basename(m), len(bmd.joints)))
+    note = ''
+    if not model and models and stem_of(models[0]).lower() == stem_of(bck).lower():
+        # the model of the same name has fewer joints: J3D drives joints by index and ignores the extra tracks
+        # (shipdolpic.bck has 3 tracks, ShipDolpic.bmd 1 joint; TFruitsBoat plays it as is)
+        mj = len(load_bmd(models[0]).joints)
+        if mj < nj:
+            model = models[0]
+            note = '; BCK has %d joint tracks, the model %d: tracks %d-%d unused (as in the game)' % (nj, mj, mj, nj - 1)
+            anim = dict(anim, joints=anim['joints'][:mj]); nj = mj
+            bmd = load_bmd(model)
     if not model:
         raise RuntimeError('the BCK animates %d joints; %s' % (
             nj, 'no model has that many: ' + ', '.join(tried) if tried else 'no matching .bmd found (use --model or --map)'))
@@ -139,7 +154,8 @@ def convert_bck(bck, models, outdir, rel, scale, with_pmx, log):
     os.makedirs(dest, exist_ok=True)
     vmd = os.path.join(dest, stem_of(bck) + '.vmd')
     bck2vmd.write_vmd(vmd, name, frames, scaled)
-    status = 'ok  %d frames x %d bones, model %s -> %s' % (len(frames), nj, os.path.basename(model), os.path.relpath(vmd, outdir))
+    status = 'ok  %d frames x %d bones, model %s -> %s%s' % (len(frames), nj, os.path.basename(model),
+                                                         os.path.relpath(vmd, outdir), note)
     if with_pmx:
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):

@@ -226,7 +226,7 @@ It also writes the bone rig (`scene.pmx`, CSV, JSON), so pass `--models` to keep
 |---|---|---|---|
 | `[n/N]` | `.bmd` (+ `.bmt`, `.btk`, `.brk` with the same name) | bmd2mmd | `<outdir>/<folder>/<model>/` PMX, effects, `_btk.vmd` |
 | `[anim]` | `.bck`; `.btk` that isn't a model's own | batch_anim2vmd, bck2vmd, btk_morph | VMD next to the model folders; a UV-morph PMX + VMD per extra `.btk` |
-| `[bti]` | `.bti` | bti2png, bti2pmx | `bti/*.dds`; `flag*.bti` → `bti_pmx/<flag>/` (flag), `wave.bti` → plane, as build_all.sh |
+| `[bti]` | `.bti` | bti2png, bti2pmx, wave2pmx | `bti/*.dds`; `flag*.bti` → `bti_pmx/<flag>/` (flag); `wave.bti` → `bti_pmx/wave/` (the game's sea-sparkle grid and shader) |
 | `[jpa]` | `.jpa` | jpa2pmx, jpa_bake | `effects/<name>/` particle PMX + .fx, `_baked.pmx` + `_baked.vmd` + `_baked_morph.vmd` (`--no-jpa-bake`: carrier only) |
 | `[ddsmips]` | DDS in `<outdir>` | ddsmips | old-filter mip levels rebuilt |
 | `[flags]`, `[sun]`, `[scene]` | scene.bin | flags2pmx, sun2pmx, scene2morph, scene2pmx | see below |
@@ -246,12 +246,12 @@ Tested on a game-style folder (scene.bin, map.bmd, the sun folder with `glow.brk
 `--no-flags` and `--no-sun` skip steps 1 and 2.
 
 ## Batch animation converter (`tools/batch_anim2vmd.py`)
-Converts every `.bck` and `.btk` in a folder (recursively) to VMD. Each animation is matched to its `.bmd` by name (`democannon_dom.bck` → `democannon_dom.bmd`, then `democannon.bmd`; a `prefix-` is ignored; a model in the same folder wins; failing that, a same-folder model sharing the first name part, so `eggyoshi_true.bck` finds `eggyoshi_normal.bmd`).
+Converts every `.bck` and `.btk` in a folder (recursively) to VMD. Each animation is matched to its `.bmd` by name (`democannon_dom.bck` → `democannon_dom.bmd`, then `democannon.bmd`; a `prefix-` is ignored; a model in the same folder wins; failing that, a same-folder model sharing the first name part, so `eggyoshi_true.bck` finds `eggyoshi_normal.bmd`) Animations the game shares between models are listed from the decomp: `billboardrot.bck` and `billboardrotrev.bck` go to `billboardsun.bmd` (or `billboarddol.bmd`).
 ```
 python tools/batch_anim2vmd.py <input folder> <outdir> [--scale 0.125] [--model MODEL.bmd] [--map ANIM=MODEL ...]
                                  [--bck-only | --btk-only] [--with-pmx] [--btk-loops N] [--btk-tol 1e-4] [-v]
 ```
-- **.bck → `<outdir>/<sub folder>/<anim>.vmd`**, bone keys as `bck2vmd.py` writes them. The BCK's joint count must equal the model's, so an animation never gets applied to the wrong skeleton (`democannon_dom.bck` fails with a clear message until `democannon_dom.bmd` is present). Joints with scale tracks get `<joint>_sx/_sy/_sz` morph keys; `--with-pmx` also writes the matching PMX (built with `--scale-morphs all`) in `<outdir>/<sub folder>/<anim>/`.
+- **.bck → `<outdir>/<sub folder>/<anim>.vmd`**, bone keys as `bck2vmd.py` writes them. The BCK's joint count must equal the model's, so an animation never gets applied to the wrong skeleton (`democannon_dom.bck` fails with a clear message until `democannon_dom.bmd` is present). One exception, as in the game: when the model of the **same name** has fewer joints than the BCK has tracks, the first tracks drive its joints and the rest are unused (`shipdolpic.bck` has 3 tracks, `ShipDolpic.bmd` 1 joint), and the status line says so. Joints with scale tracks get `<joint>_sx/_sy/_sz` morph keys; `--with-pmx` also writes the matching PMX (built with `--scale-morphs all`) in `<outdir>/<sub folder>/<anim>/`.
 - **.btk → `<outdir>/<sub folder>/<anim>/<model>.pmx` + `<model>_btk.vmd`.** The VMD drives UV morphs whose offsets depend on the animation, so each BTK gets its own converted model (the same conversion as `bmd2mmd --btk-mode uvmorph`, with the model's `.bmt` applied). Load the PMX from that folder together with the VMD. Tracks that are not plain UV transforms stay in the shader and are listed; a BTK with no usable track writes no VMD and is reported as failed. The read-back UV error is checked as in `bmd2mmd`.
 - A failure does not stop the batch. `batch_anim_log.txt` in the output folder has the details, and the exit status is 1 if anything failed.
 
@@ -309,11 +309,12 @@ Given the game's sun folder, `sun2pmx` converts its three models with `bmd2mmd` 
 Each .jpa (JEFFjpa1) becomes a **particle carrier PMX**: N quads (the most particles the emitter can have alive), all skinned to an **`emitter`** bone. Each quad carries its particle index and random seeds in AddUV1/AddUV3. The matching `.fx`, applied automatically by the `.emd`, runs the emitter on the GPU from the decoded JPA blocks:
 - **BEM1 (emitter):** volume (cube, sphere, cylinder, torus, point, circle, line) with size, sweep and min radius. Rate, or fixed-interval division counts, per frame. Burst vs. continuous emission, start frame and lifetime ± random. Omni/axis/direction/random initial velocity with spread. Per-frame air resistance, integrated in closed form.
 - **FLD1 (fields):** gravity and air as acceleration or constant velocity, random as per-particle drift. Other field types are listed as notes in the .fx header.
-- **BSP1 (shape):** billboard, Y-billboard or velocity-aligned quads (Direction/Stripe/Line) using the JPA 50-unit base quad × base size. Prm/env colors, with their color-animation tables baked into a small `*_colorramp.dds`. The TEV color combine for `colorInSelect`, blend factors, Z mode and the alpha test.
+- **BSP1 (shape):** billboard, Y-billboard or velocity-aligned quads (Direction/Line) using the JPA 50-unit base quad × base size. **Stripe / StripeCross** are ribbons, as `JPADrawExecStripe(Cross)` draws them: one triangle strip (two crossed strips for StripeCross) through every live particle in creation order, width = 25 × base size, u 0 → 1 across, v 0 (newest) → 1 (oldest) along. The carrier holds 8 vertices per segment between consecutively created particles; a segment is drawn while both its particles live. Prm/env colors, with their color-animation tables baked into a small `*_colorramp.dds`. The TEV color combine for `colorInSelect`, blend factors, Z mode and the alpha test.
 - **ESP1:** alpha and scale in/out timing, and rotation (angle, speed, random).
-- **ETX1:** the second texture as a mask. Indirect distortion is noted, not emulated.
+- **ETX1:** the second texture as a mask (TEV stage 1: colour × mask colour, alpha × mask alpha, on unscrolled coordinates). Indirect distortion is noted, not emulated.
+- **PMX material texture:** MMD draws one texture per material, so when an effect has a mask the PMX material gets `tex/<name>_masked.dds` = main texture × mask (the main texture through its texture matrix at time 0). The .fx still samples the two textures separately.
 - **KFA1 (emitter key animation):** VolumeSize, VolumeSweep, VolumeMinRad, LifeTime, InitialVelOmni, InitialVelAxis, InitialVelDir and Spread keys are Hermite curves on the emitter clock; each particle takes the value at the frame it spawned (looped when the key track loops), in the .fx and in the bake alike. Rate, Moment and Scale keys are noted, not emulated.
-- **Texture scroll (BSP1):** the main texture scrolls by `incTrans` per frame of each particle's age (the mask/second texture doesn't scroll), in the .fx and in the bake.
+- **Texture matrix (BSP1):** `JPADrawExecSetTexMtx`: uv' = T/2 + S·(uv − T/2 − (static translation + incTrans × tick)), with the static scale S (e.g. 0.69 × 1.52 on the fountain). The tick is each particle's age, or the emitter clock for stripes. The mask/second texture doesn't scroll. Scroll rotation is noted, not emulated.
 
 | effect | what it is | particles |
 |---|---|---|
@@ -322,7 +323,7 @@ Each .jpa (JEFFjpa1) becomes a **particle carrier PMX**: N quads (the most parti
 | democannon_c | muzzle glow flash (DirBillboard) with a color ramp | 12 |
 | democannon_d | lingering smoke, 0.1/frame for 240 frames | 25 |
 | democannon_e | single directional glow with a color ramp | 1 |
-| ms_pinna_funsui | Pinna fountain water jet (continuous; StripeCross drawn as velocity streaks) | 21 |
+| ms_pinna_funsui | Pinna fountain water jet (continuous; StripeCross: two crossed ribbons along the jet's arc, noise texture × the dome-shaped mask) | 21 |
 
 **Using them:** load the PMX and move or rotate the `emitter` bone. The demo-cannon effects are offset from their attach point the same way as in game. To follow the cannon, set `emitter`'s **outside parent** to democannon's `nullA`/`nullB`/`nullC`. Effect parameters (MMEffect): `Start frame`, `Loop length` (bursts replay every N frames; 0 = once), `Speed`, `Size`. Time follows the MMD timeline at 30 game frames per second.
 
@@ -333,7 +334,7 @@ Each .jpa (JEFFjpa1) becomes a **particle carrier PMX**: N quads (the most parti
 
 | file | what it holds |
 |---|---|
-| `<name>_baked.pmx` | one bone `p###` per particle (child of `emitter`) carrying **crossed quads**: 3 for billboards, 2 for Y-billboards and for velocity-stretched shapes (Direction/Stripe/Line), which the bone turns onto the particle's velocity. One material per particle. The quads rest collapsed at the bone and get their size from morphs, so a dead particle is simply size 0. |
+| `<name>_baked.pmx` | one bone `p###` per particle (child of `emitter`) carrying **crossed quads**: 3 for billboards, 2 for Y-billboards and for velocity-stretched shapes (Direction/Line), which the bone turns onto the particle's velocity. One material per particle. The quads rest collapsed at the bone and get their size from morphs, so a dead particle is simply size 0. **Stripes:** the ribbon(s) instead. Each segment is a material `s###` whose two ends are skinned to the bones of the two particles; the bones carry the stripe frame (width axis, direction), `p###_size` the width, the UV morph `p###_v` the particle's place along the ribbon, and the material morph `s###_hide` hides a segment unless both its particles live. |
 | `<name>_baked.vmd` | bone keys: each particle's position (and direction for stretched shapes) |
 | `<name>_baked_morph.vmd` | morph keys: per-particle size `p###_size` (or `p###_sx` / `p###_sy` when X and Y scale differently), per-particle fade `p###_fade` (material morph: alpha × (1 − weight)), and the texture scroll as UV morphs: `p###_su` / `p###_sv` per particle, keyed by its own age (one full tile at weight 1, so the wrapping sampler repeats it), or one texture-wide pair `uv_scroll_u` / `uv_scroll_v` by timeline frame when per-particle morphs would pass MMD's 255 |
 
@@ -341,9 +342,9 @@ Each .jpa (JEFFjpa1) becomes a **particle carrier PMX**: N quads (the most parti
 - **Length:** one cycle for burst effects, 300 frames (10 s) for continuous ones; `--bake-frames N` changes it.
 - **Using it:** load `<name>_baked.pmx`, then both VMDs onto it. Move the `emitter` bone to place it, as with the MME version.
 - **With MME:** `<name>_baked.emd` applies the same `<name>.fx`, which draws one camera-facing quad per particle and ignores the baked bones and morphs (the other crossed quads are skipped). Leave the effect's Start frame / Speed at 0 / 1 and it stays in step with the VMDs.
-- **Without MME, by design:** quads face fixed directions (crossed) rather than the camera; particle spin isn't baked; additive blending becomes normal alpha blending; colour uses the first colour of the colour ramp (the ramp's alpha is in the fade keys); the mask (second texture) isn't applied. These are printed as notes.
+- **Without MME, by design:** quads face fixed directions (crossed) rather than the camera; particle spin isn't baked; additive blending becomes normal alpha blending; colour uses the first colour of the colour ramp (the ramp's alpha is in the fade keys); the mask is baked into the `_masked.dds` texture, so a masked effect's texture doesn't scroll (the mask would slide with it). These are printed as notes.
 - **MMD morph limit:** MMD lists at most 255 morphs. If particles × morphs per particle would exceed it, the fade morphs are left out first, and the tool says which `--max-particles` fits.
-- **`effects/ms_pinna_funsui` is built from the game's .jpa** (21 StripeCross jets, continuous): the PMX/.fx plus `ms_pinna_funsui_baked.pmx`, `_baked.vmd` (bone keys) and `_baked_morph.vmd` (21 size morphs and 42 per-particle scroll UV morphs, 63 in all). Its KFA1 track animates InitialVelDir 118 → 116 → 118 over a 30-frame loop, so the jets rise and fall; that is now emulated instead of averaged. Checked: the key curve against `j3danim.hermite` (3e-14) and the generated HLSL run as Python (identical); every quad corner of the bake read back from the files against the simulation (≤ 3e-5 MMD units, 300 frames); every vertex UV against corner × tiling + increment × age, mod 1 (exact). The other five effects aren't baked yet (no .jpa sources in the package); `build_all.sh` now bakes every effect it converts.
+- **`effects/ms_pinna_funsui` is built from the game's .jpa** (StripeCross through 21 particles, continuous): the PMX/.fx plus `ms_pinna_funsui_baked.pmx` (two crossed ribbons, 21 segments), `_baked.vmd` (bone keys) and `_baked_morph.vmd` (21 width, 21 ribbon-v and 21 segment-hide morphs, 63 in all). It used to show a white blob: the stripe was drawn as 21 separate quads, each with the whole noise texture (`P_msm_ami1`) and no mask. Now it is the game's ribbon with `P_msm_ami1` × `P_ms_funmsk1_ia`. Ribbon check: every visible ribbon vertex read back from the files against the .fx's stripe math re-derived in game space, ≤ 3e-5 MMD units, v exact, segment visibility identical, at 6 frames. Its KFA1 track animates InitialVelDir 118 → 116 → 118 over a 30-frame loop, so the jets rise and fall; that is now emulated instead of averaged. Checked: the key curve against `j3danim.hermite` (3e-14) and the generated HLSL run as Python (identical); every quad corner of the bake read back from the files against the simulation (≤ 3e-5 MMD units, 300 frames); every vertex UV against corner × tiling + increment × age, mod 1 (exact). The other five effects aren't baked yet (no .jpa sources in the package); `build_all.sh` now bakes every effect it converts.
 - **Scale:** the fountain's three scene.bin placements are scale (1, 1, 1), and the game ignores the placement scale anyway: `TEffectPinnaFunsui::emitEffect` builds the effect matrix from position and rotation only (`MsMtxSetXYZRPH`) and never calls `setGlobalScale`. So there is no scale to put in a morph.
 
 ## Joint animation (`tools/bck2vmd.py`)
@@ -396,7 +397,19 @@ Turns any .bti into a textured PMX plus a matching `.fx` (open the .pmx, then as
 - Transparency is picked from the texture's alpha (`--blend auto`): cut-out flags get an alpha test, soft alpha gets alpha blending, and solid textures render opaque. You can override with `--blend opaque|alphatest|alpha|add`.
 - Vertex layout matches the stage models: UV = texcoord, AddUV1 = (u, v), AddUV2 = vertex color (white).
 
-Included in bti_pmx/: flagmonte, flagredsun and flagwhite (flags with wave), and wave (a 200×400 ground plane with alpha blending).
+Included in bti_pmx/: flagmonte, flagredsun and flagwhite (flags with wave), and wave (the game's sea sparkle, below).
+
+### The sea sparkle (`tools/wave2pmx.py`, `bti_pmx/wave/`)
+The game doesn't put `wave.bti` on a model. `TMapObjWave` (doldecomp/sms, `src/MoveBG/MapObjWave.cpp`) draws it every frame on a grid around Mario, and `wave.fx` does exactly that on the MMD timeline:
+- **Grid:** 5200 × 5200 game units in 200-unit cells (26 × 27 vertices). Mario isn't in MMD, so it follows the camera, or the model's `center` bone with *Follow camera* = 0.
+- **Height:** y = A·sin(0.02·x/6.28318 + p₁) + B·sin(0.03·z/6.28318 + p₂), with p₁ += 0.02 and p₂ += 0.03 per frame. A/B is 30/25 for Delfino Plaza and the default case; `--stage N` picks another stage's values from `TMapObjWave::load`.
+- **Texture:** two layers of `wave.bti`: uv₀ = (0.0012x + s₀, 0.0012z) and uv₁ = (0.0012x, 0.0015z + s₁), with s₀ and s₁ += 0.0015 per frame.
+- **TEV:** colour = 2 × vertex colour (200, 200, 255), which is white. Alpha = 2 × tex(uv₁).a × tex(uv₀).a × vertex alpha, and the vertex alpha fades square-wise to 0 at the grid's edge.
+- **Blend and alpha test:** source × source alpha + destination × source colour (additive). The alpha test keeps alpha ≥ 0x55 **or** ≤ 0x23, so mid alphas are cut, which draws the foam outlines. Depth test on, no depth write, no culling.
+- **Without MME:** a flat grid.
+- **In the project:** `delfino_plaza.pmm` loads it after the stage.
+
+The package's wave was built from the earlier `wave.dds`. With `wave.bti`: `python tools/wave2pmx.py wave.bti <package>/bti_pmx`. `build_all.sh` and `batch_bmd2mmd.py` (`--wave-stage`) route `wave.bti` here.
 
 ### Flags at their scene size (`tools/flags2pmx.py`)
 The flag placements in scene.bin carry scales like 1×8×2, but the game doesn't scale a flag model. From the decompiled `TMapObjFlag::init` (doldecomp/sms, `src/MoveBG/MapObjFlag.cpp`), it builds each flag's cloth grid from the scale (scale X is unused):
@@ -413,7 +426,7 @@ The flag placements in scene.bin carry scales like 1×8×2, but the game doesn't
 | flagredsun_4p3x7 | flagRedsun, 4.3 × 7 | 14 × 4 | 81.25 × 40.3 | 1 |
 | flagredsun_3p8x6 | flagRedsun, 3.8 × 6 | 12 × 3 | 68.75 × 31.7 | 1 |
 
-`scene2pmx` links each flag placement to the PMX of its size (`converted_model`), and `scene2pmm` places them at scale 1. Checked against the game's transform, every grid corner of all 9 flags in the PMM lands within 0.0001 MMD units. Without MME the flags show flat. `build_all.sh` runs this before `scene2pmx`. The unsized `bti_pmx/flagwhite` etc. from bti2pmx stay for free use.
+**Placed flags:** next to each size's PMX (at the origin), `flags2pmx` writes one PMX per placement with its scene.bin **position and rotation** built in, as `TMapObjFlag` places it (`MsMtxSetXYZRPH`: world = pos + R(rot) × local): `flagwhite_0.pmx` … `flagwhite_3.pmx`, `flagmonte_0…2.pmx`, `flagredsun_0.pmx`, `flagredsun_1.pmx`, each with its own `.fx` (own start phase, as the game starts each flag at a random phase). The flutter moves along the vertex normal, which is the flag's rotated local X, so the same effect works placed or not. `scene2pmx` links each flag placement to its placed PMX (`converted_model`), and `scene2pmm` loads it at the origin, unrotated, scale 1. Checked against the game's transform, every grid corner of all 9 flags in the PMM lands within 0.0001 MMD units. Without MME the flags show flat. `build_all.sh` runs this before `scene2pmx`. The unsized `bti_pmx/flagwhite` etc. from bti2pmx stay for free use.
 
 ## Rebuilding everything
 `sh tools/build_all.sh <folder with the game files> <outdir>` regenerates every model, texture, shader, .emd and the scene rig in one go. Files are matched by name (map.bmd, sky.bmt, sea.btk, scene.bin ...).
@@ -437,5 +450,6 @@ python tools/bck2vmd.py model.bmd anim.bck out.vmd
 python tools/batch_anim2vmd.py <folder with .bmd/.bck/.btk> <outdir> [--with-pmx]   (all .bck and .btk to VMD)
 python tools/bti2pmx.py flag.bti -o outdir [--mode flag|plane|board] [--width W] [--segments N] [--bones N] [--no-wave] [--blend ...]
 python tools/flags2pmx.py scene.bin <package> [--bti DIR]
+python tools/wave2pmx.py wave.bti <package>/bti_pmx [--stage N]
 ```
 Requires Python 3, numpy and Pillow.

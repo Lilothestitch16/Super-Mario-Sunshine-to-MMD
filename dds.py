@@ -123,6 +123,21 @@ def dxt1_encode(img):
     return out.tobytes()
 
 
+def rgba_to_dds(path, img):
+    """Writes an RGBA uint8 image (h, w, 4) as A8R8G8B8 with a full alpha-weighted mip chain."""
+    img = np.ascontiguousarray(img, np.uint8); h, w = img.shape[:2]
+    full = mip_count(w, h); levels = []; last = None
+    for i in range(full):
+        lw, lh = max(1, w >> i), max(1, h >> i)
+        cur = img if i == 0 else downsample(last)[:lh, :lw]
+        levels.append(cur[..., [2, 1, 0, 3]].tobytes()); last = cur
+    with open(path, 'wb') as fp:
+        fp.write(_header(w, h, full, w * 4, PF_ARGB))
+        for l in levels:
+            fp.write(l)
+    return dict(format='A8R8G8B8', mips=full)
+
+
 # ------------------------------------------------------------------ main entry
 def gx_to_dds(path, data, tex, palette=None):
     """tex: dict with fmt,w,h,data_off,mips. Writes a DDS with a full mip chain."""

@@ -240,11 +240,15 @@ def build(scene_path, pkg, out_pmm, root=None, scale=0.125, stage=True, with_rig
             continue
         if len(instances) >= max_models:
             skipped += 1; continue
-        add(r['converted_model'], r['desc'] or r['type'], r['type'], r['pos'], r['rot'],
-            (1, 1, 1) if scene2pmx.scale_in_model(r) else r['scale'])      # sized flags: scale is in the model
-    # the game's lens glow and lens flare draw over the finished picture: last
+        if scene2pmx.placement_in_model(r):        # flags2pmx placed flag: position, rotation and scale are in the model
+            add(r['converted_model'], r['desc'] or r['type'], r['type'], (0, 0, 0), (0, 0, 0), (1, 1, 1))
+        else:
+            add(r['converted_model'], r['desc'] or r['type'], r['type'], r['pos'], r['rot'],
+                (1, 1, 1) if scene2pmx.scale_in_model(r) else r['scale'])      # sized flags: scale is in the model
+    # the sea sparkle (wave2pmx: additive, no depth write) after the stage; the game's lens glow and flare last
     if stage:
-        for rel, nm, en in (('sun/sun_glow/sun_glow.pmx', 'sun glow', 'TLensGlow'),
+        for rel, nm, en in (('bti_pmx/wave/wave.pmx', 'wave', 'TMapObjWave'),
+                            ('sun/sun_glow/sun_glow.pmx', 'sun glow', 'TLensGlow'),
                             ('sun/sun_lensfx/sun_lensfx.pmx', 'lens flare', 'TLensFlare')):
             if os.path.exists(os.path.join(pkg, rel)) and len(instances) < max_models:
                 instances.append(dict(name=nm, name_en=en, path=model_path(rel), info=info(rel), bone_pose={},

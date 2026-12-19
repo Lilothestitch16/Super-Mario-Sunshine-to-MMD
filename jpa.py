@@ -53,13 +53,17 @@ def parse(path):
             keymask = be('I', d, q + 0x70)[0]
         elif tag == 'BSP1':
             q = o
-            b = dict(base_size=be('2f', d, q + 0x18), shape=d[q + 0x24], dir_type=d[q + 0x25], rot_type=d[q + 0x26],
+            b = dict(base_size=(be('f', d, q + 0x1C)[0], be('f', d, q + 0x18)[0]),   # JPABaseShape: Y at 0x18, X at 0x1C
+                     list_flags=d[q + 0x44], shape=d[q + 0x24], dir_type=d[q + 0x25], rot_type=d[q + 0x26],
                      color_in_select=d[q + 0x30], blend=(d[q + 0x35], d[q + 0x36], d[q + 0x37]),
                      alpha_cmp=(d[q + 0x39], d[q + 0x3A], d[q + 0x3B], d[q + 0x3C], d[q + 0x3D]),
                      z=(d[q + 0x3F], d[q + 0x40], d[q + 0x41]), tex_idx=d[q + 0x4F], tex_anim_flags=d[q + 0x4C],
                      color_prm=rgba(be('I', d, q + 0x64)[0]), color_env=rgba(be('I', d, q + 0x68)[0]),
                      tiling=(fx(be('h', d, q + 0x88)[0]) * 10, fx(be('h', d, q + 0x8A)[0]) * 10),
-                     tex_scroll=bool(d[q + 0x96]), tex_inc_trans=(fx(be('h', d, q + 0x8C)[0]), fx(be('h', d, q + 0x8E)[0])),
+                     tex_scroll=bool(d[q + 0x96]),
+                     tex_static_trans=(fx(be('h', d, q + 0x80)[0]) * 10, fx(be('h', d, q + 0x82)[0]) * 10),
+                     tex_static_scale=(fx(be('h', d, q + 0x84)[0]) * 10, fx(be('h', d, q + 0x86)[0]) * 10),
+                     tex_scroll_rot=fx(be('h', d, q + 0x94)[0]), tex_inc_trans=(fx(be('h', d, q + 0x8C)[0]), fx(be('h', d, q + 0x8E)[0])),
                      color_anim_max=be('H', d, q + 0x5C)[0], prm_anim=None, env_anim=None, tex_idx_anim=None)
             if b['tex_anim_flags'] & 1:
                 b['tex_idx_anim'] = list(d[q + be('H', d, q + 0x12)[0]: q + be('H', d, q + 0x12)[0] + d[q + 0x4E]])

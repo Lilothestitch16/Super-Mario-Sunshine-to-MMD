@@ -11,7 +11,7 @@ folder (if any) the object uses.
 
 usage: scene2pmx.py scene.bin outdir [--scale 0.125] [--name scene] [--models DIR] [--exclude coins,lights,shines,ambient,watercoins|none]
 """
-import os, sys, math, json, csv, struct, argparse
+import os, re, sys, math, json, csv, struct, argparse
 import numpy as np
 import sms_scene
 from bmd2mmd import write_pmx
@@ -38,6 +38,19 @@ def flag_variant(tex, sy, sz):
     The game builds each flag's cloth grid from its scale (TMapObjFlag::init), so every size is its own model."""
     f = lambda v: ('%g' % v).replace('.', 'p').replace('-', 'm')
     return '%s_%sx%s' % (tex.lower(), f(float(sy)), f(float(sz)))
+
+
+def flag_placed_name(desc):
+    """flags2pmx's per-placement PMX name: "flagWhite 0" -> flagwhite_0"""
+    return re.sub(r'[^0-9a-z]+', '_', desc.lower()).strip('_')
+
+
+def placement_in_model(row):
+    """True when the row's converted model already has the placement's position, rotation and scale built in
+    (flags2pmx's placed flags): the PMM then loads it at the origin"""
+    cm = row.get('converted_model') or ''
+    return row.get('type') == 'MapObjFlag' and bool(cm) and \
+        os.path.splitext(os.path.basename(cm))[0] == flag_placed_name(row.get('desc') or '')
 
 
 def scale_in_model(row):
@@ -199,8 +212,9 @@ def convert(path, outdir, scale=0.125, name='scene', models_dir=None, exclude=DE
             return
         bi = add_bone(n['desc'], n['type'], pl['pos'], pl['rot'], parent, frame)
         conv = known_models.get(pl['model'].lower(), '') if pl['model'] else ''
-        if n['type'] == 'MapObjFlag' and pl['model']:      # the flag built at this placement's size (flags2pmx)
-            conv = known_models.get(flag_variant(pl['model'], pl['scale'][1], pl['scale'][2]), conv)
+        if n['type'] == 'MapObjFlag' and pl['model']:      # the flag built at this placement (flags2pmx)
+            conv = known_models.get(flag_placed_name(n['desc'] or ''),
+                                    known_models.get(flag_variant(pl['model'], pl['scale'][1], pl['scale'][2]), conv))
         if not conv and n['type'].lower() in TYPE_LINKS:
             conv = known_models.get(TYPE_LINKS[n['type'].lower()], '')
         rows.append(dict(bone=bones[bi]['name'], type=n['type'], desc=n['desc'], character=pl['character'],
