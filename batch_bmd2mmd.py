@@ -1,12 +1,18 @@
 """batch_bmd2mmd: convert a game folder (recursively) with every tool of the package, in this order:
 
   [n/N]     every .bmd -> PMX (bmd2mmd), with its .bmt, .btk (UV morphs + VMD) and .brk (TEV colour animation)
+            (the game's sun parts model/glow/sun_lensfx.bmd: left to the [sun] step, see --sun-parts-as-models)
   [anim]    every .bck -> VMD, and every .btk that isn't a model's own -> UV-morph PMX + VMD (batch_anim2vmd / bck2vmd)
+  [bmd2dds] every texture of every .bmd/.bdl/.bmt -> <outdir>/textures/<model>/*.dds and every .bti ->
+            textures/<name>.dds, with exactly the mip levels it has in the game (bmd2dds; --bmd2dds-bti also saves
+            each model texture as a .bti, --bmd2dds-png as a .png; --tex-full-mips: chains down to 1x1)
+  [tex]     BRRES .tex0 (+ .plt0) -> textures/<name>.dds, .brres -> textures/<archive>/*.dds (tex2dds)
   [bti]     every .bti -> <outdir>/bti/*.dds (bti2png); flag*.bti also as PMX in bti_pmx/ (bti2pmx); wave.bti ->
             bti_pmx/wave/, the game's sea-sparkle grid with its shader (wave2pmx)
   [jpa]     every .jpa -> <outdir>/effects/<name>/ particle PMX + .fx, and baked PMX + bone VMD + morph/UV VMD (jpa2pmx)
   [ddsmips] DDS files left in <outdir> by older versions get their generated mip levels rebuilt
-  per scene.bin: [flags] flags2pmx, [sun] sun2pmx, [scene] scene2morph/scene2pmx, [pmm] scene2pmm (read back: check_pmm)
+  per scene.bin: [flags] flags2pmx, [jpaplace] the effects scene.bin places (fountains) with their position/rotation/
+                 scale built in -> effects/<effect>/<effect>_<k>.pmx (+ baked), [sun] sun2pmx, [scene] scene2morph/scene2pmx, [pmm] scene2pmm (read back: check_pmm)
   [validate] with --validate: every generated shader compiled with glslang (validate_fx, validate_simple_fx)
 Each step has a --no-... switch; library modules (j3d, gxtex, dds, jpa, jpa_bake, btk_morph, j3danim, sms_scene) are used
 by these.  Details of the model step:
@@ -38,7 +44,8 @@ separately: the game stores nothing to be exact to there.
 import argparse, contextlib, io, os, re, struct, sys, traceback
 import numpy as np
 import subprocess, shutil as _shutil
-import bmd2mmd, j3d, scene2morph, flags2pmx, sun2pmx, ddsmips, jpa2pmx, bti2pmx, scene2pmm, check_pmm, wave2pmx
+import tex2dds, bmd2dds
+import bmd2mmd, j3d, scene2morph, flags2pmx, sun2pmx, ddsmips, jpa2pmx, bti2pmx, scene2pmm, check_pmm, wave2pmx, jpaplace
 import batch_anim2vmd
 
 TOOLS = os.path.dirname(os.path.abspath(__file__))
@@ -236,7 +243,22 @@ def main():
     ap.add_argument('--no-anim', action='store_true', help='skip .bck/.btk animations (batch_anim2vmd)')
     ap.add_argument('--anim-with-pmx', action='store_true', help='.bck: also write the matching PMX with scale morphs')
     ap.add_argument('--no-bti', action='store_true', help='skip standalone .bti textures (bti2png, bti2pmx)')
+    ap.add_argument('--sun-parts-as-models', action='store_true',
+                    help='also convert the game\'s sun parts (model/glow/sun_lensfx.bmd) as plain models in the model '
+                         'step (default: only the [sun] step\'s placed versions in sun/)')
+    ap.add_argument('--no-tex', action='store_true',
+                    help='skip [tex]: the textures of every .bmd/.bdl/.bmt/.tex0/.brres as .dds in <outdir>/textures (tex2dds)')
+    ap.add_argument('--bmd2dds-bti', action='store_true',
+                    help='[bmd2dds]: also save each model texture as a standalone .bti next to its .dds')
+    ap.add_argument('--bmd2dds-png', action='store_true', help='[bmd2dds]: also save each texture as a .png')
+    ap.add_argument('--no-bmd2dds', dest='no_tex', action='store_true', help='skip [bmd2dds] and [tex] (same as --no-tex)')
+    ap.add_argument('--tex-full-mips', action='store_true',
+                    help='[tex]: complete each DDS mip chain down to 1x1 (default: exactly the game\'s own mip levels)')
     ap.add_argument('--no-jpa', action='store_true', help='skip .jpa particle effects (jpa2pmx)')
+    ap.add_argument('--no-jpa-place', action='store_true',
+                    help='skip jpaplace (one placed copy of each effect per scene.bin placement)')
+    ap.add_argument('--jpa-place-no-scale', action='store_true',
+                    help='jpaplace: ignore the placement scale, as the game does')
     ap.add_argument('--wave-stage', type=int, default=None,
                     help='SMS stage number for wave.bti\'s wave heights (TMapObjWave::load; default 30/25)')
     ap.add_argument('--no-jpa-bake', action='store_true', help='.jpa: no baked PMX + VMDs, only the MME particle carrier')
@@ -254,7 +276,7 @@ def main():
     # the game's sun models (sun/model.bmd, glow.bmd, sun_lensfx.bmd) get the SunModelScale morph: the SunModel's
     # scene.bin scale x 0.4 (TSunModel::load), like sun2pmx's placed copies
     sun_scale, sun_parts = None, set()
-    if scenes and not a.no_sun_scale_morph:
+    if scenes:
         sun_scale = tuple(np.array(sun2pmx.find_sun(scenes[0][0])[2], float) * sun2pmx.GAME_SCALE_FACTOR)
         for path_, _ in models:
             if os.path.abspath(path_) in sun_parts:
@@ -269,10 +291,22 @@ def main():
     failed, mismatched = [], []
     n_steps = 0
     with open(log_path, 'w', encoding='utf-8') as log:
+        # the game's sun parts are converted by the [sun] step into sun/sun_model, sun_glow, sun_lensfx, with the
+        # game's placement code (locked to the sun on screen, flare along the sun - screen-centre line); a plain
+        # model-step copy of them would just sit at the origin, so it is only made with --sun-parts-as-models
+        sun_by_step = {} if (a.no_sun or a.sun_parts_as_models or not scenes) else {
+            os.path.abspath(v[0]): k for p_, _ in models for k, v in sun2pmx.find_part_files(os.path.dirname(p_)).items()
+            if os.path.abspath(v[0]) in sun_parts}
         for i, (path, rel) in enumerate(models, 1):
             name = os.path.splitext(os.path.basename(path))[0]
             label = os.path.join(rel, name)
             out = os.path.join(a.outdir, rel, name)
+            if os.path.abspath(path) in sun_by_step:
+                part = sun_by_step[os.path.abspath(path)]
+                line = '[%d/%d] %s: ok  the game\'s sun part -> sun/%s/%s.pmx by the [sun] step (placed like the game; ' \
+                       '--sun-parts-as-models also converts it here)' % (i, len(models), label, part, part)
+                log.write(line + '\n\n'); say(line)
+                continue
             buf = io.StringIO()
             try:
                 bmt, btk, brk = companion(path, '.bmt'), companion(path, '.btk'), companion(path, '.brk')
@@ -283,7 +317,7 @@ def main():
                         smooth_angle=a.smooth_angle, normalize_normals=False,
                         btk_mode='shader' if a.btk_shader else 'uvmorph', btk_loops=a.btk_loops,
                         model_scale_morphs=[dict(name='SunModelScale', name_en='SunModel scale x0.4', factors=sun_scale)]
-                        if os.path.abspath(path) in sun_parts else (), **PRESETS.get(name.lower(), {}))
+                        if os.path.abspath(path) in sun_parts and not a.no_sun_scale_morph else (), **PRESETS.get(name.lower(), {}))
                 # a fresh parse, so the check does not share state with the conversion
                 bmd = j3d.BMD(path)
                 game, generated, bad, worst = check_normals(bmd, V, os.path.join(out, name + '.pmx'), a.scale)
@@ -292,7 +326,7 @@ def main():
                 verdict = 'MISMATCH (%d vertices)' % bad if bad else (
                     'ok' if game else 'NO NORMALS IN THIS BMD (all normals generated)')
                 status = '%s  game normals %d, generated %d, max diff %.1e' % (verdict, game, generated, worst)
-                if os.path.abspath(path) in sun_parts:
+                if os.path.abspath(path) in sun_parts and not a.no_sun_scale_morph:
                     status += '  | morph SunModelScale x%s' % '/'.join('%g' % x for x in sun_scale)
                 btk_line = next((l.strip() for l in buf.getvalue().splitlines() if 'BTK ->' in l), None)
                 if btk_line:
@@ -327,6 +361,30 @@ def main():
                     return st, bad
                 run_step(log, a.verbose, 'anim', os.path.join(rel_, os.path.basename(path_)), do, failed, mismatched)
                 n_steps += 1
+        # ---- [bmd2dds] every texture of every .bmd/.bdl/.bmt and .bti -> <outdir>/textures/ (bmd2dds);
+        #      [tex] BRRES .tex0/.brres (tex2dds). Exactly the game's mip levels unless --tex-full-mips.
+        if not a.no_tex:
+            tex_out = os.path.join(a.outdir, 'textures')
+            for ext_ in ('.bmd', '.bdl', '.bmt', '.bti', '.tex0', '.brres'):
+                for path_, rel_ in find_ext(a.input, ext_):
+                    def do(buf, path_=path_, rel_=rel_, ext_=ext_):
+                        od_ = os.path.join(tex_out, rel_)
+                        if ext_ == '.bti':
+                            res = bmd2dds.convert_bti(path_, od_, a.bmd2dds_png, a.tex_full_mips)
+                        elif ext_ in bmd2dds.MODEL_EXTS:
+                            res = bmd2dds.convert_model(path_, od_, a.bmd2dds_bti, a.bmd2dds_png, a.tex_full_mips)
+                        else:
+                            res = tex2dds.convert_file(path_, od_, None, False, lambda m: buf.write(m + '\n'),
+                                                       game_mips_only=not a.tex_full_mips)
+                        for p_, st_ in res:
+                            buf.write('  %s  %s\n' % (os.path.relpath(p_, a.outdir), st_))
+                        if not res:
+                            return 'no textures (untextured model)', False
+                        where = os.path.relpath(os.path.dirname(res[0][0]), a.outdir)
+                        return '%d texture(s) -> %s' % (len(res), where), False
+                    run_step(log, a.verbose, 'bmd2dds' if ext_ in bmd2dds.MODEL_EXTS + ('.bti',) else 'tex',
+                             os.path.join(rel_, os.path.basename(path_)), do, failed, mismatched)
+                    n_steps += 1
         # ---- [bti] standalone textures: DDS (bti2png) in <outdir>/bti; flags and wave also as PMX (bti2pmx), as build_all.sh
         if not a.no_bti:
             for path_, rel_ in find_ext(a.input, '.bti'):
@@ -410,12 +468,33 @@ def main():
                 if a.verbose:
                     say(buf.getvalue())
                 say(line)
+            # placed particle effects before the scene steps, so scene2pmx/scene2pmm link each placement to its file
+            if not a.no_jpa and not a.no_jpa_place and find_ext(a.input, '.jpa'):
+                buf = io.StringIO()
+                try:
+                    with contextlib.redirect_stdout(buf):
+                        res = jpaplace.convert(path, [in_root, os.path.dirname(path)], pkg, not a.no_jpa_bake,
+                                               a.bake_frames, not a.jpa_place_no_scale, a.scale)
+                    ok_ = [n_ for n_, st_ in res if st_ == 'ok']; miss = [n_ for n_, st_ in res if st_ != 'ok']
+                    status = 'ok  %d placed effect(s)%s%s' % (len(ok_), ': ' + ', '.join(ok_) if ok_ else '',
+                                                             '  (no .jpa for %s)' % ', '.join(miss) if miss else '')
+                except (Exception, SystemExit) as e:
+                    failed.append(os.path.join(rel, 'scene.bin jpaplace'))
+                    status = 'FAILED  %s: %s' % (type(e).__name__, e); buf.write(traceback.format_exc())
+                line = '[jpaplace] %s: %s' % (os.path.join(rel, 'scene.bin'), status)
+                log.write('%s\n%s\n' % (line, buf.getvalue()))
+                if a.verbose:
+                    say(buf.getvalue())
+                say(line)
             if not a.no_sun:
                 buf = io.StringIO()
                 try:
+                    # the game's sun: model.bmd in a folder named sun, or next to glow.bmd / sun_lensfx.bmd
                     sun_model = a.sun_model or next((p_ for p_, r_ in find_models(in_root)
-                                                     if os.path.basename(r_).lower() == 'sun'
-                                                     and os.path.basename(p_).lower() == 'model.bmd'), None)
+                                                     if re.sub(r'^[0-9a-f]{8}-', '', os.path.basename(p_).lower()) == 'model.bmd'
+                                                     and (os.path.basename(r_).lower() == 'sun'
+                                                          or {'sun_glow', 'sun_lensfx'} & set(
+                                                              sun2pmx.find_part_files(os.path.dirname(p_))))), None)
                     with contextlib.redirect_stdout(buf):
                         sun2pmx.convert(path, pkg, a.sun_texture, a.scale, sun_model)
                     parts = [l.split()[0] for l in buf.getvalue().splitlines() if '-> sun/' in l]

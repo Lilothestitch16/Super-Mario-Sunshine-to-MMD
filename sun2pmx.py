@@ -65,6 +65,9 @@ float4x4 ViewMatrixInverse : VIEWINVERSE;
 float3   CameraPosition    : POSITION < string Object = "Camera"; >;
 float4   MatDiffuse        : DIFFUSE < string Object = "Geometry"; >;
 float4x4 SunBone           : CONTROLOBJECT < string name = "(self)"; string item = "sun"; >;
+// the game's sun models (sun2pmx's sun_model / sun_glow): when one of them is loaded it draws the sun
+bool     GameSunModel      : CONTROLOBJECT < string name = "sun_model.pmx"; >;
+bool     GameSunGlow       : CONTROLOBJECT < string name = "sun_glow.pmx"; >;
 
 float SunDistance < string UIName = "Distance (inside sky)"; string UIWidget = "Slider"; float UIMin = 100; float UIMax = 20000; > = 9000;
 float SunRadiusDeg < string UIName = "Disc radius (deg)"; string UIWidget = "Slider"; float UIMin = 0.2; float UIMax = 20; > = %(radius).4f;
@@ -72,7 +75,8 @@ float GlowScale < string UIName = "Glow size"; string UIWidget = "Slider"; float
 float3 SunColor < string UIName = "Sun colour"; string UIWidget = "Color"; > = float3(1.0, 0.97, 0.85);
 float3 GlowColor < string UIName = "Glow colour"; string UIWidget = "Color"; > = float3(1.0, 0.85, 0.55);
 float Intensity < string UIName = "Intensity"; string UIWidget = "Slider"; float UIMin = 0; float UIMax = 3; > = 1.0;
-float GeneratedDisc < string UIName = "Generated disc (0 = off)"; string UIWidget = "Slider"; float UIMin = 0; float UIMax = 1; > = %(gen)g;
+// -1 = auto: drawn while neither sun_model.pmx nor sun_glow.pmx is loaded; 0 = off; 1 = on
+float GeneratedDisc < string UIName = "Generated disc (-1 auto, 0 off, 1 on)"; string UIWidget = "Slider"; float UIMin = -1; float UIMax = 1; > = %(gen)g;
 
 #if %(has_tex)d
 texture2D SunTex < string ResourceName = "tex/%(tex)s"; >;
@@ -109,7 +113,8 @@ float4 PS(VS_OUT In) : COLOR0
     float3 rgb = SunColor * disc + GlowColor * glow * (1 - disc);
     float4 col = float4(rgb * Intensity, saturate(disc + glow));
 #endif
-    col.a *= MatDiffuse.a * GeneratedDisc;     // off by default when sun2pmx converted the game's sun models
+    float disc_on = (GeneratedDisc < 0) ? ((GameSunModel || GameSunGlow) ? 0.0 : 1.0) : GeneratedDisc;
+    col.a *= MatDiffuse.a * disc_on;           // auto: hidden behind the game's own sun models when they are loaded
     clip(col.a - 0.002);
     return col;
 }
@@ -321,7 +326,7 @@ def convert(scene_path, outdir, texture=None, scale=0.125, sun_model=None, fovy=
     open(os.path.join(d, 'sun.fx'), 'w', encoding='utf-8').write(FX % dict(
         src=os.path.basename(scene_path), gpos=tuple(round(x, 1) for x in pos), gscale=tuple(round(x, 2) for x in scl),
         has_tex=1 if tex else 0, tex=tex or '', radius=radius, how=how,
-        gen=0 if sun_dir and find_part_files(sun_dir) else 1))
+        gen=-1 if sun_dir and find_part_files(sun_dir) else 1))
     write_emd(os.path.join(d, 'sun.emd'), 'sun.fx')
     print('SunModel at game %s (scale %s) -> %s  [%s]' % (tuple(round(x) for x in pos), tuple(scl),
           os.path.join(d, 'sun.pmx'), 'texture ' + tex if tex else 'generated disc + glow'))
@@ -329,7 +334,7 @@ def convert(scene_path, outdir, texture=None, scale=0.125, sun_model=None, fovy=
     if sun_dir:
         made = convert_parts(sun_dir, d, sun_mmd, rot, scl, scale, sunset=sunset)
         if made:
-            print('  generated disc in sun.fx off by default (the game\'s models are drawn instead)')
+            print('  generated disc in sun.fx automatic: drawn only while sun_model.pmx and sun_glow.pmx are not loaded')
     return d
 
 

@@ -139,11 +139,14 @@ def rgba_to_dds(path, img):
 
 
 # ------------------------------------------------------------------ main entry
-def gx_to_dds(path, data, tex, palette=None):
-    """tex: dict with fmt,w,h,data_off,mips. Writes a DDS with a full mip chain."""
+def gx_to_dds(path, data, tex, palette=None, game_mips_only=False):
+    """tex: dict with fmt,w,h,data_off,mips. Writes a DDS with a full mip chain (the game's levels as stored, the
+    rest generated), or with game_mips_only exactly the levels the texture has in the game (no generated ones)."""
     fmt, w, h = tex['fmt'], tex['w'], tex['h']
     full = mip_count(w, h)
     game_levels = max(1, min(tex.get('mips', 1), full))
+    if game_mips_only:
+        full = game_levels
     levels = []; off = tex['data_off']; last = None
     for i in range(full):
         lw, lh = max(1, w >> i), max(1, h >> i)

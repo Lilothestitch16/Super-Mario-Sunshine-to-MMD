@@ -122,16 +122,17 @@ Each GX material has two color channels (COLOR0/ALPHA0 and COLOR1/ALPHA1). For e
   - **Ambient:** the material ambient register, 128 gray, the same value as `太陽アンビエント（オブジェクト）`.
 
   Vertices are now per shape, so a vertex shared by two materials carries each material's own lighting.
-- **Channel 1 is a specular channel** in every model that uses it (cannon, coins, bottles, basket, weathercock, FLUDD item, the map's metal/pipe/roof materials). It's lit only by slot 2 with GX SPEC attenuation and no ambient. Specular depends on the camera, so the bake uses the half-vector for a view from the sun (the brightest case), with shininess 16 (`GXInitLightShininess`; the game's value isn't stored in the files).
+- **Channel 1 is a specular channel** in every model that uses it (cannon, coins, bottles, basket, weathercock, FLUDD item, the map's metal/pipe/roof materials). It's lit only by slot 2 with GX SPEC attenuation and no ambient. It is drawn as **specular**: the game sets GX_LIGHT2 with `GXInitSpecularDir(sun)` and `GXInitLightShininess(50)` (`TLightCommon::setLight`, `src/MarioUtil/LightUtil.cpp`), so the highlight is x² / (25 − 24x²) of N·H, with N·L, light colour × channel-1 material colour. In the .fx, **Ch1 mode defaults to live**: the half-vector of the scene.bin sun and the real MMD camera, so the highlight is a small spot that moves with the view. Before, the channel was baked with a half-vector for a view from the sun and an assumed shininess of 16. That lit a broad area, and the TEV's ×3 (`(RASC + ½RASC) × 2`) washed it out to white (the cannon's white blob). The bake (Ch1 mode 0) now uses shininess 50 too. *Specular from the game sun* = off uses the MMD light instead. **Plain MMD (no MME):** materials with this channel get PMX specular = channel-1 material colour, power 25 (the MMD power closest to the shininess-50 lobe near its peak).
 - **Checked:** the cannon's diffuse channel 0 and specular channel 1 match an independent recomputation of the GX formulas (errors 5e-8 and 3e-7).
 
 **MMEffect controls (per model):**
 | control | effect |
 |---|---|
-| `Ch0 mode` / `Ch1 mode` | 0 = baked (default), 1 = live (MMD light; specular uses the real camera half-vector), 2 = unlit (material/vertex color only) |
+| `Ch0 mode` / `Ch1 mode` | 0 = baked (Ch0 default), 1 = live (Ch1 default; channel 0 uses the MMD light, specular uses the game sun and the real camera's half-vector), 2 = unlit (material/vertex color only) |
 | `Ch0 material tint` / `Ch1 material tint` | color multiplier on the channel's material color (all modes) |
 | `Ch0 ambient (live)` / `Ch1 ambient (live)` | scales the ambient term in live mode |
-| `Specular shininess (live)` | GX shininess for SPEC channels in live mode |
+| `Specular shininess (live)` | GX shininess for SPEC channels in live mode (default 50, the game's) |
+| `Specular from the game sun` | on (default): the scene.bin sun direction/colour, off: the MMD light |
 
 ## Using it in MMD + MME
 1. Load any model's `.pmx`. Its effects are applied automatically: each model folder has a **`<model>.emd`** next to the .pmx, and MME (or nanoem) reads it when the model is loaded. It assigns `fx/<model>_all.fx`, a single effect whose techniques cover every material through MME's `Subset` annotation.
@@ -228,6 +229,9 @@ It also writes the bone rig (`scene.pmx`, CSV, JSON), so pass `--models` to keep
 | `[anim]` | `.bck`; `.btk` that isn't a model's own | batch_anim2vmd, bck2vmd, btk_morph | VMD next to the model folders; a UV-morph PMX + VMD per extra `.btk` |
 | `[bti]` | `.bti` | bti2png, bti2pmx, wave2pmx | `bti/*.dds`; `flag*.bti` → `bti_pmx/<flag>/` (flag); `wave.bti` → `bti_pmx/wave/` (the game's sea-sparkle grid and shader) |
 | `[jpa]` | `.jpa` | jpa2pmx, jpa_bake | `effects/<name>/` particle PMX + .fx, `_baked.pmx` + `_baked.vmd` + `_baked_morph.vmd` (`--no-jpa-bake`: carrier only) |
+| `[bmd2dds]` | `.bmd` `.bdl` `.bmt` `.bti` | bmd2dds | `textures/<model>/*.dds`, `textures/<name>.dds` with the game's mip levels (`--bmd2dds-bti`, `--bmd2dds-png`, `--tex-full-mips`, `--no-bmd2dds`) |
+| `[tex]` | `.tex0` (+`.plt0`) `.brres` | tex2dds | `textures/<name>.dds`, `textures/<archive>/*.dds` | `textures/<model>/*.dds` (every TEX1 texture), `textures/<name>.dds` (TEX0), `textures/<archive>/*.dds` (`--no-tex`) |
+| `[jpaplace]` | scene.bin + `.jpa` | jpaplace | `effects/<name>/<name>_<k>.*`: one copy per scene.bin placement with position/rotation/scale built in (`--no-jpa-place`, `--jpa-place-no-scale`) |
 | `[ddsmips]` | DDS in `<outdir>` | ddsmips | old-filter mip levels rebuilt |
 | `[flags]`, `[sun]`, `[scene]` | scene.bin | flags2pmx, sun2pmx, scene2morph, scene2pmx | see below |
 | `[pmm]` | scene.bin | scene2pmm, check_pmm | `scene.pmm` (`--pmm-name`, `--pmm-root`), read back to the last byte |
@@ -311,6 +315,11 @@ Each .jpa (JEFFjpa1) becomes a **particle carrier PMX**: N quads (the most parti
 - **FLD1 (fields):** gravity and air as acceleration or constant velocity, random as per-particle drift. Other field types are listed as notes in the .fx header.
 - **BSP1 (shape):** billboard, Y-billboard or velocity-aligned quads (Direction/Line) using the JPA 50-unit base quad × base size. **Stripe / StripeCross** are ribbons, as `JPADrawExecStripe(Cross)` draws them: one triangle strip (two crossed strips for StripeCross) through every live particle in creation order, width = 25 × base size, u 0 → 1 across, v 0 (newest) → 1 (oldest) along. The carrier holds 8 vertices per segment between consecutively created particles; a segment is drawn while both its particles live. Prm/env colors, with their color-animation tables baked into a small `*_colorramp.dds`. The TEV color combine for `colorInSelect`, blend factors, Z mode and the alpha test.
 - **ESP1:** alpha and scale in/out timing, and rotation (angle, speed, random).
+- **Particle textures** carry exactly the mip levels the game stores (`P_msm_ami1`: 3, `P_ms_funmsk1_ia`: 1). GX never samples past a texture's last stored level, while a chain generated down to 1×1 washed the fountain's noise and mask out to grey whenever the jet was small on screen.
+- **Emitter rotation (BEM1):** whole degrees, as the game reads it (`JPAGetXYZRotateMtx(mRot.x * 182, ...)`, 182 = 65536/360). The fountain's -61° turns its jet up into an arc. Older versions read it as a fraction of a half-turn (-0.33°), so the jet shot out flat.
+- **Fields** (gravity etc.) act in the emitter's global frame (`JPAGravityField::set`: `mGlobalRotation`), not turned by the emitter's own rotation, so the fountain's gravity still points down.
+- **Particle rotation (ESP1):** as `JPADraw::initParticle` builds it in s16 angle units: angle = rotateAngle × π + random(−1..1) × randomAngle × 2π, speed = rotateSpeed × π × (1 + randomSpeed × random(0..1)) per frame, spin direction + with the probability at 0x62. Older versions doubled the angle and speed (× 2π) and swapped the random-speed and random-angle fields. That put the fountain's crossed ribbons 90° apart instead of 45°, so it showed a wide sheet where the game shows a narrow column.
+- **Stripe frame:** seeded with the emitter's Y axis at spawn and carried along each particle's path, as the game carries `params->unk0` from frame to frame, so a falling jet doesn't flip its ribbon. Checked against a frame-by-frame recomputation in the game's way: ≤ 1.4e-5 MMD units.
 - **ETX1:** the second texture as a mask (TEV stage 1: colour × mask colour, alpha × mask alpha, on unscrolled coordinates). Indirect distortion is noted, not emulated.
 - **PMX material texture:** MMD draws one texture per material, so when an effect has a mask the PMX material gets `tex/<name>_masked.dds` = main texture × mask (the main texture through its texture matrix at time 0). The .fx still samples the two textures separately.
 - **KFA1 (emitter key animation):** VolumeSize, VolumeSweep, VolumeMinRad, LifeTime, InitialVelOmni, InitialVelAxis, InitialVelDir and Spread keys are Hermite curves on the emitter clock; each particle takes the value at the frame it spawned (looped when the key track loops), in the .fx and in the bake alike. Rate, Moment and Scale keys are noted, not emulated.
@@ -327,7 +336,21 @@ Each .jpa (JEFFjpa1) becomes a **particle carrier PMX**: N quads (the most parti
 
 **Using them:** load the PMX and move or rotate the `emitter` bone. The demo-cannon effects are offset from their attach point the same way as in game. To follow the cannon, set `emitter`'s **outside parent** to democannon's `nullA`/`nullB`/`nullC`. Effect parameters (MMEffect): `Start frame`, `Loop length` (bursts replay every N frames; 0 = once), `Speed`, `Size`. Time follows the MMD timeline at 30 game frames per second.
 
-`scene.pmx` links the three Pinna fountain placements to `effects/ms_pinna_funsui`.
+### Placed effects (`tools/jpaplace.py`)
+- **Water sprays:** each Pinna fountain lands on a `MapObjWaterSpray` ("WaterSprayCylinder", `汎用水しぶき（シリンダー）`), the splash where the arc comes down. jpaplace places them with `ms_shib_cyl1.jpa` (other spray models use `ms_shib_cub1.jpa`) as `effects/ms_shib_cyl1/ms_shib_cyl1_<k>.*`, with the settings the object reads from the end of its scene.bin data (`TMapObjWaterSpray::load` / `initMapObj`): emit rate 50 → 0.5 per frame (`setRate`), particle scale 300 → ×3 (`setGlobalParticleScale`), object scale on positions (`setGlobalScale`; 1.2 on spray 1), and global PRM colour (255, 255, 255, alpha 150). The landing points confirm the fountains' physics: fountain 0's arc comes down at x ≈ -3149, z ≈ -624, and spray 0 stands at (-3112, 702, -691); fountain 1's at (-1616, -776), with spray 1 at (-1546, 700, -697).
+
+scene.bin places the Pinna fountain three times (`EffectPinnaFunsui`; `EffectBiancoFunsui` → `ms_bia_funsui.jpa` works the same way). `jpaplace.py` writes one set of files per placement, with its position, rotation and scale built in, so each one loads in the right spot on its own:
+
+| placement | game position | rotation (Y) | scale | files in `effects/ms_pinna_funsui/` |
+|---|---|---|---|---|
+| ピンナ噴水エフェクト 0 | (-3149.4, 110, -2854.57) | 0° | 1 | `ms_pinna_funsui_0.pmx` / `.fx` / `.emd`, `ms_pinna_funsui_0_baked.pmx` + `_baked.vmd` + `_baked_morph.vmd` |
+| ピンナ噴水エフェクト 1 | (-2118.39, 110, -2949.06) | 13° | 1 | `ms_pinna_funsui_1…` (same set) |
+| ピンナ噴水エフェクト 2 | (-1440, 100, -3560) | 41° | 1 | `ms_pinna_funsui_2…` (same set) |
+
+- The `emitter` bone rests at the placement's position. The rotation (degrees, Rz·Ry·Rx as `MsMtxSetXYZRPH`) and the scale act inside the emitter, about that bone. Moving or turning `emitter` still moves the effect from there. For the baked version, the particle bones rest there too, so their VMD keys stay relative to it.
+- **Scale:** the game builds the fountain's matrix from position and rotation only (`TEffectPinnaFunsui::emitEffect`), so in game the scale does nothing. jpaplace applies it anyway: positions and velocities × scale, particle size × the cube root of its product. `--no-scale` (batch: `--jpa-place-no-scale`) follows the game. The stock scene.bin has (1, 1, 1) on all three, so both give the same result here.
+- `scene.pmx` and the scene morph files link each placement to its own file, and `delfino_plaza.pmm` loads the three at the origin, since the placement is already in them.
+- Checked: each placed bake read back from its PMX + VMDs equals the unplaced bake moved by the placement (≤ 1e-4 MMD units at coordinates around 400, i.e. float precision; UVs and segment visibility identical). A test placement with rotation 90° and scale 2 moves every particle centre exactly (6.8e-14) and doubles the sizes. All 8 fountain shaders compile.
 
 ### Baked particles for plain MMD (`jpa2pmx.py --bake`)
 `--bake` writes three more files next to each effect's normal PMX/.fx. They play the same particles in plain MikuMikuDance, no MME needed:
@@ -401,7 +424,7 @@ Included in bti_pmx/: flagmonte, flagredsun and flagwhite (flags with wave), and
 
 ### The sea sparkle (`tools/wave2pmx.py`, `bti_pmx/wave/`)
 The game doesn't put `wave.bti` on a model. `TMapObjWave` (doldecomp/sms, `src/MoveBG/MapObjWave.cpp`) draws it every frame on a grid around Mario, and `wave.fx` does exactly that on the MMD timeline:
-- **Grid:** 5200 × 5200 game units in 200-unit cells (26 × 27 vertices). Mario isn't in MMD, so it follows the camera, or the model's `center` bone with *Follow camera* = 0.
+- **Grid:** 5200 × 5200 game units in 200-unit cells (26 × 27 vertices). It moves with the model's `center` bone: moving, raising or rotating `center` moves the whole sea surface (grid, waves and texture), and without MME the flat grid follows it too. Mario isn't in MMD; set *Follow camera* = 1 to slide the grid under the camera the way the game slides it under Mario (the waves and texture stay put in `center`'s space).
 - **Height:** y = A·sin(0.02·x/6.28318 + p₁) + B·sin(0.03·z/6.28318 + p₂), with p₁ += 0.02 and p₂ += 0.03 per frame. A/B is 30/25 for Delfino Plaza and the default case; `--stage N` picks another stage's values from `TMapObjWave::load`.
 - **Texture:** two layers of `wave.bti`: uv₀ = (0.0012x + s₀, 0.0012z) and uv₁ = (0.0012x, 0.0015z + s₁), with s₀ and s₁ += 0.0015 per frame.
 - **TEV:** colour = 2 × vertex colour (200, 200, 255), which is white. Alpha = 2 × tex(uv₁).a × tex(uv₀).a × vertex alpha, and the vertex alpha fades square-wise to 0 at the grid's edge.
@@ -446,6 +469,8 @@ python tools/bti2png.py *.bti -o outdir [--format dds|png]   (DDS by default)
 python tools/sun2pmx.py scene.bin package_dir [--texture sun.bti] [--sun-dir DIR | --sun-model model.bmd] [--sunset]
 python tools/scene2pmm.py scene.bin package_dir out.pmm [--root WINPATH]
 python tools/jpa2pmx.py effect.jpa -o outdir [--bake [--bake-frames N]]
+python tools/tex2dds.py <files or folders> -o <outdir> [--palette file.plt0] [--png]
+python tools/jpaplace.py scene.bin <folder with the .jpa files> <outdir> [--bake [--bake-frames N]] [--no-scale]
 python tools/bck2vmd.py model.bmd anim.bck out.vmd
 python tools/batch_anim2vmd.py <folder with .bmd/.bck/.btk> <outdir> [--with-pmx]   (all .bck and .btk to VMD)
 python tools/bti2pmx.py flag.bti -o outdir [--mode flag|plane|board] [--width W] [--segments N] [--bones N] [--no-wave] [--blend ...]
@@ -453,3 +478,33 @@ python tools/flags2pmx.py scene.bin <package> [--bti DIR]
 python tools/wave2pmx.py wave.bti <package>/bti_pmx [--stage N]
 ```
 Requires Python 3, numpy and Pillow.
+
+## Every .bmd/.bti texture to DDS (`tools/bmd2dds.py`)
+```
+python tools/bmd2dds.py                       (run inside a folder: it and its sub folders -> ./dds/)
+python tools/bmd2dds.py <folder or files>... [-o <outdir>] [--bti] [--png] [--flat] [--full-mips]
+```
+- **Mipmaps:** each DDS has exactly the mip levels the texture has in the game (its TEX1/BTI mip count), all decoded as stored, with nothing generated. A texture without mipmaps gives a single-level DDS; `map.bmd`'s `A_tamatekari06` (I4, 5 levels) gives 5. `--full-mips` instead completes the chain down to 1×1 (the game's levels as stored, the rest generated alpha-weighted, as in the models' `tex/`). Checked: every level is byte-identical to the same level of the full-chain file, with no extra bytes.
+- **Output:** every texture of every `.bmd`/`.bdl`/`.bmt` → `dds/<sub folders>/<model>/<texture>.dds`, and every standalone `.bti` → `dds/<sub folders>/<name>.dds`. It uses bmd2mmd's writer, so with `--full-mips` the files are byte-identical to the models' own `tex/` (checked on `map.bmd`: 31 of 31).
+- `--bti` also saves each model texture as a standalone `.bti` next to its `.dds`: the TEX1 header with its offsets rebased, the palette and every stored mip level. Each one converts back to the same `.dds` (31 of 31).
+- `--png` also writes the top level as PNG, and `--flat` drops the sub folders.
+- Untextured models (coins, `democannon_mario`) are reported, not counted as errors.
+- **In the batch:** its own `[bmd2dds]` step converts every `.bmd`/`.bdl`/`.bmt`/`.bti` → `<outdir>/textures/` with the game's mip levels. `--bmd2dds-bti` and `--bmd2dds-png` also write `.bti`/`.png` copies, `--tex-full-mips` gives full chains, and `--no-bmd2dds` skips it. The `[tex]` step (tex2dds) handles BRRES `.tex0`/`.brres`. `build_all.sh` runs bmd2dds too. The batch's `[ddsmips]` step leaves these files as they are.
+
+## Textures to DDS (`tools/tex2dds.py`)
+`tex2dds.py` converts every texture in a container to `.dds`, on its own or as the batch's `[tex]` step:
+
+| input | output |
+|---|---|
+| `.bmd` `.bdl` `.bmt` | every texture of the TEX1 section → `<out>/<model>/<texture>.dds` (a texture listed twice in TEX1 is written once) |
+| `.bti` | `<out>/<name>.dds` |
+| `.tex0` (BRRES texture, e.g. exported from BrawlBox) | `<out>/<name>.dds`; C4/C8/C14X2 take the `.plt0` of the same name next to it, or `--palette` |
+| `.brres` | every TEX0 inside → `<out>/<archive>/<texture>.dds`, paired with the PLT0 of the same name |
+
+- **Formats:** all GX formats (I4, I8, IA4, IA8, RGB565, RGB5A3, RGBA8, C4, C8, C14X2, CMPR). CMPR stays DXT1 block for block, and the rest become A8R8G8B8. The game's own mip levels are kept as stored, and the rest of the chain is generated alpha-weighted. `--png` also writes the top level as PNG.
+- **Headers:** TEX0/PLT0 headers differ between BRRES versions. The reader tries each layout and keeps the one whose name, size, format and data range all fit the file, so an unreadable header fails with a message instead of producing garbage.
+- **Checked:** `map.bmd`'s 31 textures come out byte-identical to the ones bmd2mmd writes. Test TEX0/PLT0 files in two header layouts (CMPR with 3 mips, RGB5A3, IA8 with 4 mips, C8 + RGB5A3 palette, C4 + RGB565 palette), alone and inside a `.brres`, match the same data converted as `.bti` byte for byte. These test files were built here; no BrawlBox export has been tried yet.
+
+- **Finding the game's sun (batch):** `model.bmd` counts as the sun when it is in a folder named `sun`, or next to `glow.bmd` or `sun_lensfx.bmd` (a flat folder of game files). Before, a flat folder fell back to the generated stand-in disc, the hard white circle, and the real rays, halo and lens flare were left unplaced.
+- **Sun parts in the model step:** when a scene.bin is converted and the game's sun files are found, the model step no longer makes plain copies of `model.bmd`, `glow.bmd` and `sun_lensfx.bmd`. Plain copies just sit at the origin, which is what made the sun look wrong. Their lines point to `sun/sun_model`, `sun/sun_glow` and `sun/sun_lensfx`, which the `[sun]` step builds with the game's placement code (core, rays and halo locked to the sun on screen, flare rings along the sun–screen-centre line, the SunModelScale morph) and `scene.pmm` loads after `sun/sun.pmx`, with its stand-in disc off. `--sun-parts-as-models` makes the plain copies as well. Without a scene.bin (or with `--no-sun`) they are converted as ordinary models, as before.
+- **sun.pmx on its own:** its stand-in disc is automatic (`Generated disc` = -1). It draws while neither `sun_model.pmx` nor `sun_glow.pmx` is loaded, so `sun.pmx` alone shows a sun, and hides once the game's own sun models are loaded. 0 forces it off, 1 on. `sun.pmx` needs MMEffect, and the sun sits in the scene.bin sun's direction (high in the sky), so look up to see it.

@@ -13,7 +13,9 @@ as a grid around Mario:
   blend    source x source alpha + destination x source colour (white: additive), alpha test keeps alpha >= 0x55
            OR alpha <= 0x23 (mid alphas are cut: the foam outlines), depth test on, no depth write, no culling
 The .fx does exactly that on the MMD timeline (30 game frames per second).  Mario isn't in MMD, so the grid follows
-the camera (default) or the model's "center" bone (Follow camera = 0).  Without MME the PMX shows the flat grid.
+the model's "center" bone: moving or rotating it moves the whole sea surface (grid, waves and texture).  With
+Follow camera = 1 the grid slides under the camera instead, still in the center bone's space.  Without MME the PMX
+shows the flat grid, which is skinned to "center" as well.
 
 usage: wave2pmx.py wave.bti|wave.dds outdir [--stage N] [--scale 0.125]       (writes <outdir>/wave/)
 """
@@ -33,7 +35,7 @@ float    Time           : TIME < bool SyncInEditMode = true; >;
 float4   MatDiffuse     : DIFFUSE < string Object = "Geometry"; >;
 float4x4 CenterBone     : CONTROLOBJECT < string name = "(self)"; string item = "center"; >;
 
-float FollowCamera < string UIName = "Follow camera (0 = center bone)"; string UIWidget = "Slider"; float UIMin = 0; float UIMax = 1; > = 1.0;
+float FollowCamera < string UIName = "Follow camera (0 = center bone)"; string UIWidget = "Slider"; float UIMin = 0; float UIMax = 1; > = 0.0;
 float WaveA  < string UIName = "Wave height X (game)"; string UIWidget = "Slider"; float UIMin = 0; float UIMax = 100; > = %(amp_a)g;
 float WaveB  < string UIName = "Wave height Z (game)"; string UIWidget = "Slider"; float UIMin = 0; float UIMax = 100; > = %(amp_b)g;
 float SeaLevel < string UIName = "Sea level (game)"; string UIWidget = "Slider"; float UIMin = -2000; float UIMax = 2000; > = 0.0;
@@ -54,12 +56,18 @@ VS_OUT VS(VS_IN In)
 {
     VS_OUT Out;
     float2 off = In.AddUV1.xy;
-    float3 c = (FollowCamera > 0.5) ? CameraPosition : CenterBone[3].xyz;
-    float gx = off.x + c.x / UNIT, gz = off.y - c.z / UNIT;            // game x, z (MMD z is mirrored)
+    // everything is built in the "center" bone's space and then moved with it (position and rotation): the grid,
+    // its waves and its texture move, turn and rise with the bone.  Follow camera = 1: the grid slides under the
+    // camera instead (as the game slides it under Mario), the waves and texture stay put in the bone's space.
+    float3x3 R = (float3x3)CenterBone;
+    float3 camLocal = mul(R, CameraPosition - CenterBone[3].xyz);      // camera in bone space (rigid bone: R^-1 = R^T)
+    float2 c = (FollowCamera > 0.5) ? float2(camLocal.x, -camLocal.z) / UNIT : float2(0, 0);
+    float gx = off.x + c.x, gz = off.y + c.y;                          // game x, z in bone space (MMD z is mirrored)
     float f = Time * 30.0 * Speed;
     float y = WaveA * sin(0.02 * (gx / 6.28318) + P1 + 0.02 * f)       // getWaveHeight
             + WaveB * sin(0.03 * (gz / 6.28318) + P2 + 0.03 * f);
-    Out.Pos = mul(float4(float3(gx, y + SeaLevel, -gz) * UNIT, 1), ViewProjMatrix);
+    float3 wpos = mul(float4(float3(gx, y + SeaLevel, -gz) * UNIT, 1), CenterBone).xyz;
+    Out.Pos = mul(float4(wpos, 1), ViewProjMatrix);
     float s0 = frac(S0 + 0.0015 * f), s1 = frac(S1 + 0.0015 * f);       // unk6C, unk70
     Out.Uv0 = float2(gx * 0.0012 + s0, gz * 0.0012);                   // getStaticTexPos0/1
     Out.Uv1 = float2(gx * 0.0015 * 0.8, gz * 0.0015 + s1);             // getMoveTexPos0/1
@@ -122,7 +130,7 @@ def convert(src, outdir, stage=None, scale=0.125):
     mat = dict(name='wave', name_en='wave', diffuse=(1, 1, 1, 0.5), ambient=(0.5, 0.5, 0.5), flags=0x01, tex=0,
                memo='TMapObjWave: wave.fx draws the game\'s moving grid; without MME a flat 5200-unit grid', nidx=len(faces))
     model = dict(name='wave', comment='Super Mario Sunshine sea-surface sparkle (TMapObjWave + wave.bti), by wave2pmx. '
-                                      'The .fx follows the camera, or the "center" bone with Follow camera = 0.',
+                                      'Move/rotate the "center" bone to move it; Follow camera = 1 slides the grid under the camera.',
                  verts=verts, n_adduv=4, faces=np.array(faces), materials=[mat],
                  bones=[dict(name='center', name_en='center', pos=np.zeros(3), parent=-1)], textures=['tex\\wave.dds'])
     write_pmx(os.path.join(d, 'wave.pmx'), model)

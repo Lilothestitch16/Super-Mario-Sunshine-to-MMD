@@ -126,6 +126,7 @@ def simulate(P, rnd, frame):
     lvel = vel @ R.T
     center = local * np.array([1, 1, -1.0]) * P['units']
     mvel = lvel * np.array([1, 1, -1.0])
+    mvel0 = ((v0 + cvel) @ R.T) * np.array([1, 1, -1.0])   # velocity at spawn (the stripe frame's start)
 
     # size
     sx = sy = np.ones(n)
@@ -145,7 +146,13 @@ def simulate(P, rnd, frame):
     alpha = prm[:, 3].copy()
     if P['a_en']:
         alpha *= _timing(p, P['a_in_t'], P['a_out_t'], P['a_in'], P['a_base'], P['a_out'])
-    return dict(alive=alive, center=center, vel=mvel, half=half, alpha=alpha, prm=prm, env=env, age=age)
+    return dict(alive=alive, center=center, vel=mvel, vel0=mvel0, half=half, alpha=alpha, prm=prm, env=env, age=age)
+
+
+def _origin(P):
+    """MMD position of the emitter (jpa2pmx placement): bones and the collapsed vertices rest there, the keys are
+    relative to it, so rotating the emitter bone turns the effect about its placement"""
+    return np.asarray(P.get('origin', np.zeros(3)), float).copy()
 
 
 def _texmtx(P, uvc):
@@ -232,21 +239,35 @@ def _quat_from_matrix(R):
     return tuple(q if q[3] >= 0 else -q)
 
 
+def _rotate_between(v, a, b):
+    """v turned by the smallest rotation taking unit a to unit b (Rodrigues), row-wise"""
+    ax = np.cross(a, b); s = np.linalg.norm(ax, axis=-1); c = np.sum(a * b, axis=-1)
+    k = np.where(s[:, None] > 1e-9, ax / np.maximum(s, 1e-30)[:, None], 0.0)
+    return (v * c[:, None] + np.cross(k, v) * s[:, None] + k * np.sum(k * v, axis=-1)[:, None] * (1 - c)[:, None])
+
+
 def stripe_frame(P, rnd, sim):
     """per particle (n x 3 x 3) the JPADrawExecStripe frame in MMD space, columns: ribbon-0 width axis, direction,
     ribbon-1 width axis (the particle's rotation angle already applied), as the .fx builds it"""
     n = P['n']; M = np.array([1, 1, -1.0])
     ye = (np.array(P['erot']) @ np.array([0, 1.0, 0])) * M
-    vel = sim['vel']; vl = np.linalg.norm(vel, axis=-1)
-    dirm = np.where(vl[:, None] > 1e-6, vel / np.maximum(vl, 1e-30)[:, None], [0, 1.0, 0])
-    side = -np.cross(ye[None, :], dirm); sl = np.linalg.norm(side, axis=-1)
+
+    def unit(v):
+        l = np.linalg.norm(v, axis=-1)
+        return np.where(l[:, None] > 1e-6, v / np.maximum(l, 1e-30)[:, None], [0, 1.0, 0])
+    dirm = unit(sim['vel']); dir0 = unit(sim['vel0'])
+    # the game seeds the frame with the emitter's Y axis at spawn and carries it along each frame
+    # (params->unk0 = dir x side): here the spawn frame turned by the rotation dir0 -> dir (planar paths: exact)
+    side0 = -np.cross(ye[None, :], dir0); sl = np.linalg.norm(side0, axis=-1)
     fb = np.array([0, 1.0, 0]) if P['stripe_cross'] else np.array([1.0, 0, 0])
-    side = np.where(sl[:, None] > 1e-6, side / np.maximum(sl, 1e-30)[:, None], fb)
+    side0 = np.where(sl[:, None] > 1e-6, side0 / np.maximum(sl, 1e-30)[:, None], fb)
+    side = _rotate_between(side0, dir0, dirm)
     up = _norm(np.cross(side, dirm))
     a = np.zeros(n)
     if P['r_en']:
         age = np.clip(sim['age'], 0, None)
-        a = P['r_angle'] + P['r_angle_rndm'] * rnd[:, 1] + (P['r_speed'] * (1 + P['r_speed_rndm'] * (rnd[:, 2] * 2 - 1))) * age
+        sgn = np.where(rnd[:, 3] < P.get('r_dir', 1.0), 1.0, -1.0)
+        a = P['r_angle'] + P['r_angle_rndm'] * (rnd[:, 1] * 2 - 1) + sgn * P['r_speed'] * (1 + P['r_speed_rndm'] * rnd[:, 2]) * age
     ca, sa = np.cos(a)[:, None], np.sin(a)[:, None]
     w0 = ca * side + sa * up; w1 = -sa * side + ca * up
     return np.stack([w0, dirm, w1], -1)
@@ -291,7 +312,7 @@ def bake_stripe(P, rnd, d, name, frames, tex_rel, write_pmx, notes, segments):
                         o = np.array([(-1.0 if u == 0 else 1.0) * HX, 0, 0])
                     else:
                         o = np.array([0, 0, (1.0 if u == 0 else -1.0) * HY])
-                    pos.append(np.zeros(3)); nrm.append(np.array([0, 0, -1.0]) if rib == 0 else np.array([1.0, 0, 0]))
+                    pos.append(_origin(P)); nrm.append(np.array([0, 0, -1.0]) if rib == 0 else np.array([1.0, 0, 0]))
                     uv.append(_texmtx(P, np.array([u, 0.0]))); off.append((rib, o))
                     a1.append([me, rnd[me, 0], rnd[me, 1], rnd[me, 2]]); a2.append([other, rnd[other, 0], u, rib])
                     a3.append([rnd[me, 3], rnd[me, 4], rnd[me, 5], rnd[me, 6]]); a4.append([0, u, 0, 1.0])
@@ -299,8 +320,8 @@ def bake_stripe(P, rnd, d, name, frames, tex_rel, write_pmx, notes, segments):
             faces += [base, base + 1, base + 2, base + 1, base + 3, base + 2]
     V = len(pos)
     bones = [dict(name='センター', name_en='center', pos=np.zeros(3), parent=-1),
-             dict(name='emitter', name_en='emitter', pos=np.zeros(3), parent=0, tail=(0, 2, 0))]
-    bones += [dict(name='p%03d' % k, name_en='particle %d' % k, pos=np.zeros(3), parent=1, tail=(0, 0.5, 0)) for k in range(n)]
+             dict(name='emitter', name_en='emitter', pos=_origin(P), parent=0, tail=(0, 2, 0))]
+    bones += [dict(name='p%03d' % k, name_en='particle %d' % k, pos=_origin(P), parent=1, tail=(0, 0.5, 0)) for k in range(n)]
     prm0 = sims[0]['prm'][0] if n else np.ones(4)
     col = np.clip(prm0[:3] if P['color_in'] != 0 else np.ones(3), 0, 1)
     A0 = max(float(prm0[3]), 1e-6)
@@ -437,7 +458,7 @@ def bake(P, rnd, d, name, frames, tex_rel, write_pmx, notes, segments=None):
             for (u, v) in corners:
                 cx = u * 2.0 if axial else u * 2.0 - 1.0
                 cy = v * 2.0 - 1.0
-                pos.append(np.zeros(3)); nrm.append(np.cross(ex, ey)); uv.append(_texmtx(P, np.array([u, v]) * tiling))
+                pos.append(_origin(P)); nrm.append(np.cross(ex, ey)); uv.append(_texmtx(P, np.array([u, v]) * tiling))
                 a1.append([k, rnd[k, 0], rnd[k, 1], rnd[k, 2]]); a2.append([1, 1, 1, 1])
                 a3.append([rnd[k, 3], rnd[k, 4], rnd[k, 5], rnd[k, 6]]); a4.append([qi, u, v, 1.0])
                 vb.append(2 + k)
@@ -445,8 +466,8 @@ def bake(P, rnd, d, name, frames, tex_rel, write_pmx, notes, segments=None):
             faces += [base, base + 1, base + 2, base + 1, base + 3, base + 2]
     V = len(pos)
     bones = [dict(name='センター', name_en='center', pos=np.zeros(3), parent=-1),
-             dict(name='emitter', name_en='emitter', pos=np.zeros(3), parent=0, tail=(0, 2, 0))]
-    bones += [dict(name='p%03d' % k, name_en='particle %d' % k, pos=np.zeros(3), parent=1, tail=(0, 0.5, 0)) for k in range(n)]
+             dict(name='emitter', name_en='emitter', pos=_origin(P), parent=0, tail=(0, 2, 0))]
+    bones += [dict(name='p%03d' % k, name_en='particle %d' % k, pos=_origin(P), parent=1, tail=(0, 0.5, 0)) for k in range(n)]
     prm0 = sims[0]['prm'][0] if n else np.ones(4)
     col = np.clip(prm0[:3] if P['color_in'] != 0 else np.ones(3), 0, 1)
     nq = len(planes) * 6

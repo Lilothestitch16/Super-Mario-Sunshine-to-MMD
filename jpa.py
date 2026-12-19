@@ -33,7 +33,8 @@ def parse(path):
         tag = d[o:o + 4].decode(); size, = be('I', d, o + 4)
         if tag == 'BEM1':
             q = o
-            rx, ry, rz = [v / 32767.0 * math.pi for v in be('3h', d, q + 0x24)]
+            # emitter rotation: whole degrees (JPABaseEmitter: JPAGetXYZRotateMtx(mRot.x * 182, ...), 182 = 65536/360)
+            rx, ry, rz = [math.radians(v) for v in be('3h', d, q + 0x24)]
             dirv = [fx(v) for v in be('3h', d, q + 0x64)]
             n = math.sqrt(sum(x * x for x in dirv)) or 1
             r['bem'] = dict(scale=be('3f', d, q + 0x0C), trans=be('3f', d, q + 0x18), rot=(rx, ry, rz),
@@ -84,10 +85,16 @@ def parse(path):
                             scale_in=(fx(be('h', d, q + 0x44)[0]), fx(be('h', d, q + 0x3A)[0])),
                             scale_out=(fx(be('h', d, q + 0x48)[0]), fx(be('h', d, q + 0x3E)[0])),
                             scale_out_rndm=fx(be('h', d, q + 0x34)[0]),
-                            rot_enable=bool(d[q + 0x64]), rot_angle=fx(be('h', d, q + 0x5A)[0]) * 2 * math.pi,
-                            rot_speed=fx(be('h', d, q + 0x5C)[0]) * 2 * math.pi,
-                            rot_angle_rndm=fx(be('h', d, q + 0x5E)[0]) * 2 * math.pi,
-                            rot_speed_rndm=fx(be('h', d, q + 0x60)[0]))
+                            rot_enable=bool(d[q + 0x64]),
+                            # JPADraw::initParticle: angle = rotateAngle x 32768 + randomSF x randomAngle x 65536 and
+                            # speed = rotateSpeed x (1 + randomSpeed x randomRF) x 32768 in s16 units (65536 = 360 deg),
+                            # i.e. half turns (x pi) for the angle and speed, whole turns (x 2 pi) for the random angle;
+                            # the spin direction is + with the probability at 0x62, - otherwise
+                            rot_angle=fx(be('h', d, q + 0x5A)[0]) * math.pi,
+                            rot_speed=fx(be('h', d, q + 0x5C)[0]) * math.pi,
+                            rot_speed_rndm=fx(be('h', d, q + 0x5E)[0]),
+                            rot_angle_rndm=fx(be('h', d, q + 0x60)[0]) * 2 * math.pi,
+                            rot_direction=fx(be('h', d, q + 0x62)[0]))
         elif tag == 'ETX1':
             q = o
             r['etx'] = dict(ind_mode=d[q + 0x10], ind_mtx=[fx(v) for v in be('6h', d, q + 0x12)],

@@ -103,13 +103,50 @@ def composite_mask(data, main_bt, mask_bt, mainuv, path):
     return os.path.basename(path)
 
 
-def convert(path, outdir, scale=0.125, max_particles=1024, bake=False, bake_frames=None):
+def place_matrix(place):
+    """scene.bin placement -> (A, origin): A = R x diag(scale) in game axes (MsMtxSetXYZRPH: Rz Ry Rx, degrees);
+    the game's TEffectPinnaFunsui/TEffectBiancoFunsui build their matrix from position and rotation only, so the scale
+    is applied here on request (it is (1, 1, 1) in the stock scene.bin)"""
+    rx, ry, rz = [math.radians(a) for a in place['rot']]
+    cx, sx, cy, sy, cz, sz = math.cos(rx), math.sin(rx), math.cos(ry), math.sin(ry), math.cos(rz), math.sin(rz)
+    R = np.array([[cz, -sz, 0], [sz, cz, 0], [0, 0, 1]]) @ np.array([[cy, 0, sy], [0, 1, 0], [-sy, 0, cy]]) @ \
+        np.array([[1, 0, 0], [0, cx, -sx], [0, sx, cx]])
+    sc = np.asarray(place.get('scale', (1, 1, 1)), float) if place.get('apply_scale', True) else np.ones(3)
+    return R @ np.diag(sc), sc
+
+
+def convert(path, outdir, scale=0.125, max_particles=1024, bake=False, bake_frames=None, place=None, stem=None):
+    """place: dict(pos, rot (degrees), scale) of a scene.bin placement, built into the files (emitter bone at the
+    position, the rotation and scale inside the emitter); stem: output file name (default: the effect name)"""
     r = jpa.parse(path)
     import re
     name = safe_ident(re.sub(r'^[0-9a-f]{8}-', '', os.path.splitext(os.path.basename(path))[0]))
-    d = os.path.join(outdir, name); os.makedirs(os.path.join(d, 'tex'), exist_ok=True)
+    base_name, name = name, (stem or name)          # folder, textures and colour ramp keep the effect name
+    d = os.path.join(outdir, base_name); os.makedirs(os.path.join(d, 'tex'), exist_ok=True)
     b, s, e = r['bem'], r['bsp'], r['esp']
     notes = []
+    A = np.eye(3); origin = np.zeros(3); size_mul = 1.0
+    if place:
+        A, sc = place_matrix(place)
+        origin = np.array([place['pos'][0], place['pos'][1], -place['pos'][2]]) * scale
+        size_mul = float(abs(np.prod(sc))) ** (1 / 3.0)
+        # emitter overrides an object sets after emitting (TMapObjWaterSpray::initMapObj: setRate,
+        # setGlobalParticleScale, setGlobalPrmColor / setGlobalAlpha)
+        if place.get('particle_scale') is not None:
+            size_mul = float(place['particle_scale'])
+        if place.get('rate') is not None:
+            b = r['bem'] = dict(b, rate=float(place['rate']))
+            notes.append('placement: emit rate %g per frame (set by the object)' % b['rate'])
+        if place.get('prm_color') is not None:
+            m = [c / 255.0 for c in place['prm_color']]
+            mul = lambda c: [min(255, round(c[i] * m[i])) for i in range(4)]
+            s = r['bsp'] = dict(s, color_prm=mul(s['color_prm']),
+                                prm_anim=[mul(c) for c in s['prm_anim']] if s['prm_anim'] else s['prm_anim'])
+            notes.append('placement: global PRM colour x (%s)' % ', '.join('%d' % c for c in place['prm_color']))
+        notes.append('placement: game position (%s), rotation (%s) deg, scale (%s) -> emitter bone at MMD (%s)%s' % (
+            ', '.join('%g' % v for v in place['pos']), ', '.join('%g' % v for v in place['rot']),
+            ', '.join('%g' % v for v in sc), ', '.join('%.3f' % v for v in origin),
+            '; particle size x %.3g' % size_mul if abs(size_mul - 1) > 1e-6 else ''))
 
     # ---- textures
     tex_files = []
@@ -117,7 +154,9 @@ def convert(path, outdir, scale=0.125, max_particles=1024, bake=False, bake_fram
         bt = bti_from_bytes(r['data'], t['offset'])
         pal = gxtex.read_palette(r['data'], bt['pal_off'], bt['pal_fmt'], bt['pal_cnt']) if bt['fmt'] in (8, 9, 10) else None
         fn = safe_ident(t['name']) + '.dds'
-        dds.gx_to_dds(os.path.join(d, 'tex', fn), r['data'], bt, pal)
+        # exactly the levels the game has: GX never samples below the texture's last stored level, so a chain
+        # generated down to 1x1 would wash the particle textures (noise, masks) out to grey at a distance
+        dds.gx_to_dds(os.path.join(d, 'tex', fn), r['data'], bt, pal, game_mips_only=True)
         tex_files.append((fn, bt))
     main_tex = tex_files[min(s['tex_idx'], len(tex_files) - 1)] if tex_files else None
     second = None
@@ -138,7 +177,7 @@ def convert(path, outdir, scale=0.125, max_particles=1024, bake=False, bake_fram
         return tex_mtx(uvc, tiling, sscale, strans) if s['tex_scroll'] else uvc
     pmx_tex = main_tex
     if main_tex and second:
-        pmx_tex = (composite_mask(r['data'], main_tex[1], second[1], mainuv, os.path.join(d, 'tex', name + '_masked.dds')), None)
+        pmx_tex = (composite_mask(r['data'], main_tex[1], second[1], mainuv, os.path.join(d, 'tex', base_name + '_masked.dds')), None)
         notes.append('PMX material texture %s = %s x mask %s (MMD draws one texture; the .fx samples both)' % (
             pmx_tex[0], main_tex[0], second[0]))
     if r['etx'] and r['etx']['ind_mode']:
@@ -152,7 +191,7 @@ def convert(path, outdir, scale=0.125, max_particles=1024, bake=False, bake_fram
     if has_ramp:
         prm_rows = s['prm_anim'] or [s['color_prm']]
         env_rows = s['env_anim'] or [s['color_env']]
-        ramp_len = write_ramp_dds(os.path.join(d, 'tex', name + '_colorramp.dds'), [prm_rows, env_rows])
+        ramp_len = write_ramp_dds(os.path.join(d, 'tex', base_name + '_colorramp.dds'), [prm_rows, env_rows])
 
     # ---- particle budget & per-particle randoms
     n, per_frame = particle_budget(b)
@@ -193,7 +232,7 @@ def convert(path, outdir, scale=0.125, max_particles=1024, bake=False, bake_fram
         for p in range(n):
             a = p * 4; faces += [a, a + 1, a + 2, a + 1, a + 3, a + 2]
     bones = [dict(name='センター', name_en='center', pos=np.zeros(3), parent=-1),
-             dict(name='emitter', name_en='emitter', pos=np.zeros(3), parent=0, tail=(0, 2, 0))]
+             dict(name='emitter', name_en='emitter', pos=origin.copy(), parent=0, tail=(0, 2, 0))]
     mat = dict(name=name, name_en=name, diffuse=(1, 1, 1, 1), ambient=(0, 0, 0), flags=0x01, tex=0 if pmx_tex else -1,
                memo='JPA particle carrier: %d particles; requires %s.fx (MME)' % (n, name), nidx=len(faces))
     model = dict(name=name, comment='JParticle effect %s converted by jpa2pmx (%d particles). Move the "emitter" bone to place it.' % (
@@ -232,6 +271,11 @@ def convert(path, outdir, scale=0.125, max_particles=1024, bake=False, bake_fram
     # emitter local frame: Rz*Ry*Rx like J3D
     cx, sx, cy, sy, cz, sz = math.cos(em_rot[0]), math.sin(em_rot[0]), math.cos(em_rot[1]), math.sin(em_rot[1]), math.cos(em_rot[2]), math.sin(em_rot[2])
     Rm = np.array([[cz, -sz, 0], [sz, cz, 0], [0, 0, 1]]) @ np.array([[cy, 0, sy], [0, 1, 0], [-sy, 0, cy]]) @ np.array([[1, 0, 0], [0, cx, -sx], [0, sx, cx]])
+    # fields act in the emitter's global frame (JPAGravityField::set: dir x info->unk6C = mGlobalRotation, the bind /
+    # placement rotation), not turned by the emitter's own BEM1 rotation: undo that rotation in emitter space
+    accel = Rm.T @ accel; const_vel = Rm.T @ const_vel
+    Rm = A @ Rm                                       # placement rotation/scale outside the emitter's own
+    etrans_p = A @ np.asarray(b['trans'], float)
     shape_axial = s['shape'] in AXIAL_SHAPES
     if stripe:
         notes.append('%s: ribbon through the live particles in creation order (v 0 = newest .. 1 = oldest), texture '
@@ -249,15 +293,15 @@ def convert(path, outdir, scale=0.125, max_particles=1024, bake=False, bake_fram
                     scale_out=(1, 1), rot_angle=0, rot_speed=0, rot_angle_rndm=0, rot_speed_rndm=0, scale_out_rndm=0)
     S = {}
     S['P'] = dict(
-        name=name, src=os.path.basename(path), n=n, per_frame=f(per_frame), rate=f(b['rate']),
+        name=name, ramp=base_name, src=os.path.basename(path), n=n, per_frame=f(per_frame), rate=f(b['rate']),
         continuous=1 if b['max_frame'] <= 0 else 0, max_frame=b['max_frame'], start=b['start_frame'], life=life,
         life_rndm=f(b['life_time_rndm']), volume=b['volume_type'], vsize=f(b['volume_size']), vsweep=f(b['volume_sweep'] or 1.0),
         vminrad=f(b['volume_min_rad']), fixed_interval=1 if (b['flags'] & 2) else 0, divn=max(1, b['div_number']),
         omni=f(b['vel_omni']), axis=f(b['vel_axis']), vrnd=f(b['vel_rndm']), vdir=f(vel_dir), spread=f(b['spread']),
-        vratio=f(b['init_vel_ratio']), edir=fv(b['dir']), etrans=fv(b['trans']), escale=fv(b['scale']),
+        vratio=f(b['init_vel_ratio']), edir=fv(b['dir']), etrans=fv(etrans_p), escale=fv(b['scale']),
         erot0=fv(Rm[0]), erot1=fv(Rm[1]), erot2=fv(Rm[2]),
         drag=f(drag), drag_rndm=f(b['air_resist_rndm']), accel=fv(accel), cvel=fv(const_vel), rdrift=f(rand_drift),
-        base_size=fv(s['base_size']), axial=1 if shape_axial else 0, yonly=1 if s['shape'] == 10 else 0,
+        base_size=fv(np.asarray(s['base_size']) * size_mul), axial=1 if shape_axial else 0, yonly=1 if s['shape'] == 10 else 0,
         prm=fv([c / 255 for c in s['color_prm']]), env=fv([c / 255 for c in s['color_env']]),
         has_ramp=1 if has_ramp else 0, ramp_len=f(max(1, (s['color_anim_max'] or 1))),
         color_in=COLOR_IN.get(s['color_in_select'], 'tex.rgb * prm.rgb'),
@@ -266,7 +310,7 @@ def convert(path, outdir, scale=0.125, max_particles=1024, bake=False, bake_fram
         s_en=1 if esp['scale_enable'] else 0, s_in_t=f(esp['scale_in_timing']), s_out_t=f(esp['scale_out_timing']),
         s_in=fv(esp['scale_in']), s_out=fv(esp['scale_out']),
         r_en=1 if esp['rot_enable'] else 0, r_angle=f(esp['rot_angle']), r_speed=f(esp['rot_speed']),
-        r_angle_rndm=f(esp['rot_angle_rndm']), r_speed_rndm=f(esp['rot_speed_rndm']),
+        r_angle_rndm=f(esp['rot_angle_rndm']), r_speed_rndm=f(esp['rot_speed_rndm']), r_dir=f(esp.get('rot_direction', 1.0)),
         units=f(scale), loop_len=loop_len,
         tex=main_tex[0] if main_tex else '', wrap='WRAP' if (main_tex and main_tex[1]['wrap_s']) else 'CLAMP',
         has_tex=1 if main_tex else 0, second=second[0] if second else '', has_second=1 if second else 0,
@@ -298,9 +342,9 @@ def convert(path, outdir, scale=0.125, max_particles=1024, bake=False, bake_fram
                   vsize=float(b['volume_size']), vsweep=b['volume_sweep'] or 1.0, vminrad=b['volume_min_rad'],
                   fixed_interval=bool(b['flags'] & 2), divn=float(max(1, b['div_number'])), omni=b['vel_omni'],
                   axis=b['vel_axis'], vrnd=b['vel_rndm'], vdir=vel_dir, spread=b['spread'], vratio=b['init_vel_ratio'],
-                  edir=b['dir'], etrans=b['trans'], escale=b['scale'], erot=Rm.tolist(), drag=drag,
+                  edir=b['dir'], etrans=etrans_p.tolist(), escale=b['scale'], erot=Rm.tolist(), drag=drag,
                   drag_rndm=b['air_resist_rndm'], accel=accel.tolist(), cvel=const_vel.tolist(), rdrift=rand_drift,
-                  base_size=s['base_size'], axial=shape_axial, yonly=s['shape'] == 10,
+                  base_size=tuple(np.asarray(s['base_size']) * size_mul), axial=shape_axial, origin=origin, yonly=s['shape'] == 10,
                   prm=s['color_prm'], env=s['color_env'], prm_anim=s['prm_anim'], env_anim=s['env_anim'],
                   ramp_len=max(1, s['color_anim_max'] or 1), color_in=s['color_in_select'],
                   a_en=esp['alpha_enable'], a_in_t=esp['alpha_in_timing'], a_out_t=esp['alpha_out_timing'],
@@ -310,7 +354,8 @@ def convert(path, outdir, scale=0.125, max_particles=1024, bake=False, bake_fram
                   tiling=uv_tiling, mtx_tiling=tiling, sscale=sscale, strans=strans,
                   scroll=s['tex_scroll'], inc=s['tex_inc_trans'],
                   stripe=stripe, stripe_cross=s['shape'] == 6, r_en=esp['rot_enable'], r_angle=esp['rot_angle'],
-                  r_angle_rndm=esp['rot_angle_rndm'], r_speed=esp['rot_speed'], r_speed_rndm=esp['rot_speed_rndm'])
+                  r_angle_rndm=esp['rot_angle_rndm'], r_speed=esp['rot_speed'], r_speed_rndm=esp['rot_speed_rndm'],
+                  r_dir=esp.get('rot_direction', 1.0))
         frames = bake_frames or (loop_len if b['max_frame'] > 0 else 300)
         if esp['rot_enable'] and not shape_axial and not stripe:
             notes.append('baked: particle spin is drawn by the .fx only (crossed quads have no screen plane)')
@@ -408,6 +453,7 @@ static const float  A_IN_T = %(a_in_t)s, A_OUT_T = %(a_out_t)s, A_IN = %(a_in)s,
 static const float  S_IN_T = %(s_in_t)s, S_OUT_T = %(s_out_t)s;
 static const float2 S_IN = %(s_in)s, S_OUT = %(s_out)s;
 static const float  R_ANGLE = %(r_angle)s, R_SPEED = %(r_speed)s, R_ANGLE_RNDM = %(r_angle_rndm)s, R_SPEED_RNDM = %(r_speed_rndm)s;
+static const float  R_DIR = %(r_dir)s;   // probability of the + spin direction
 static const float2 TILING = %(tiling)s;
 static const float2 SCROLL = %(scroll)s;          // BSP1 texture scroll per frame (particle age; stripes: emitter clock)
 static const bool   TEX_MTX = %(tex_mtx)d;               // texture matrix on (JPADrawExecSetTexMtx)
@@ -424,7 +470,7 @@ texture2D Tex2 < string ResourceName = "tex/%(second)s"; >;
 sampler2D Tex2Samp = sampler_state { texture = <Tex2>; MINFILTER = LINEAR; MAGFILTER = LINEAR; MIPFILTER = LINEAR; ADDRESSU = CLAMP; ADDRESSV = CLAMP; };
 #endif
 #if %(has_ramp)d
-texture2D Ramp < string ResourceName = "tex/%(name)s_colorramp.dds"; >;
+texture2D Ramp < string ResourceName = "tex/%(ramp)s_colorramp.dds"; >;
 sampler2D RampSamp = sampler_state { texture = <Ramp>; MINFILTER = POINT; MAGFILTER = POINT; MIPFILTER = NONE; ADDRESSU = CLAMP; ADDRESSV = CLAMP; };
 #endif
 
@@ -569,11 +615,17 @@ VS_OUT VS(VS_IN In)
 
     if (STRIPE) {
         // JPADrawExecStripe(Cross): frame X = side, Y = direction, Z = up carried from the emitter's Y axis
+        // the game seeds the frame with the emitter's Y axis at spawn and carries it along every frame
+        // (params->unk0 = dir x side, per particle): the spawn frame turned by the rotation dir0 -> dir
         float3 dirG = (length(lvel) > 1e-6) ? normalize(lvel) : float3(0, 1, 0);
-        float3 side = cross(mul(EROT, float3(0, 1, 0)), dirG);
+        float3 lvel0 = mul(EROT, v0 + CONST_VEL);
+        float3 dir0 = (length(lvel0) > 1e-6) ? normalize(lvel0) : float3(0, 1, 0);
+        float3 side = cross(mul(EROT, float3(0, 1, 0)), dir0);
         side = (length(side) > 1e-6) ? normalize(side) : (STRIPE_CROSS ? float3(0, 1, 0) : float3(1, 0, 0));
+        float3 rax = cross(dir0, dirG); float rs = length(rax), rc = dot(dir0, dirG);
+        if (rs > 1e-6) { rax /= rs; side = side * rc + cross(rax, side) * rs + rax * dot(rax, side) * (1 - rc); }
         float3 upG = normalize(cross(dirG, side));
-        float a = R_EN ? R_ANGLE + R_ANGLE_RNDM * r0.y + (R_SPEED * (1 + R_SPEED_RNDM * (r0.z * 2 - 1))) * age : 0;
+        float a = R_EN ? R_ANGLE + R_ANGLE_RNDM * (r0.y * 2 - 1) + ((r0.w < R_DIR) ? 1 : -1) * R_SPEED * (1 + R_SPEED_RNDM * r0.z) * age : 0;
         float sa = sin(a), ca = cos(a), su = In.Add2.z, v = rank / (elems - 1);
         float3 o = (In.Add2.w < 0.5) ? (su < 0.5 ? -1 : 1) * halfSize.x * (ca * side + sa * upG)
                                      : (su < 0.5 ? 1 : -1) * halfSize.y * (-sa * side + ca * upG);
@@ -595,7 +647,7 @@ VS_OUT VS(VS_IN In)
         halfSize.x *= 2;
     }
     if (R_EN && !AXIAL) {
-        float a = R_ANGLE + R_ANGLE_RNDM * r0.y + (R_SPEED * (1 + R_SPEED_RNDM * (r0.z * 2 - 1))) * age;
+        float a = R_ANGLE + R_ANGLE_RNDM * (r0.y * 2 - 1) + ((r0.w < R_DIR) ? 1 : -1) * R_SPEED * (1 + R_SPEED_RNDM * r0.z) * age;
         float sa = sin(a), ca = cos(a);
         c = float2(c.x * ca - c.y * sa, c.x * sa + c.y * ca);
     }

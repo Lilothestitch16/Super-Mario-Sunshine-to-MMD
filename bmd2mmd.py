@@ -81,7 +81,7 @@ def write_pmx(path, model):
     w.p('i', len(mats))
     for m in mats:
         w.s(m['name']); w.s(m['name_en'])
-        w.p('4f', *m['diffuse']); w.p('3f', 0, 0, 0); w.p('f', 5.0); w.p('3f', *m['ambient'])
+        w.p('4f', *m['diffuse']); w.p('3f', *m.get('specular', (0, 0, 0))); w.p('f', m.get('power', 5.0)); w.p('3f', *m['ambient'])
         # 0x02 = MMD ground shadow: always off (stage geometry and props shouldn't cast it)
         w.p('B', m['flags'] & ~0x02); w.p('4f', 0, 0, 0, 1); w.p('f', 0.0)
         w.idx(ts, m['tex']); w.idx(ts, -1); w.p('B', 0)
@@ -174,7 +174,10 @@ def tri_list(typ, n):
 
 SUN_DIR_GAME = np.array([200000.0, 500000.0, 200000.0])   # scene.bin 太陽（オブジェクト）
 SUN_COLOR = np.array([1.0, 1.0, 1.0])
-SPEC_SHININESS = 16.0   # GXInitLightShininess value assumed for the specular sun (not stored in the files)
+SPEC_SHININESS = 50.0   # TLightCommon::mShininess (src/MarioUtil/LightUtil.cpp): GXInitLightShininess(GX_LIGHT2, 50)
+
+
+SPEC_MMD_POWER = 25.0   # MMD specular power closest to the GX shininess-50 lobe near its peak
 
 
 def spec_attn(x, s):
@@ -206,7 +209,8 @@ def bake_channels(bmd, V, shape_material, sun_dir=SUN_DIR_GAME, sun_color=SUN_CO
                 if ch['diffusefn'] == 2: d = np.maximum(d, 0)
                 elif ch['diffusefn'] == 0: d = np.ones_like(d)
                 if ch['attnfn'] == 0:
-                    # GX_AF_SPEC: attn = poly(N.H) with GXInitLightShininess; baked with H = L (view from the sun)
+                    # GX_AF_SPEC: attn = poly(N.H) with GXInitLightShininess; a bake has no camera, so H = L
+                    # (the highlight as seen from the sun).  The .fx default for these channels is live (real camera).
                     x = np.where(ndl[vid] >= 0, np.maximum(ndl[vid], 0), 0)
                     att = spec_attn(x, SPEC_SHININESS)
                 else:
@@ -1040,7 +1044,8 @@ float SMS_VertexColorStrength < string UIName = "Vertex color"; string UIWidget 
 float SMS_Brightness          < string UIName = "Brightness";   string UIWidget = "Slider"; float UIMin = 0.0; float UIMax = 2.0; > = 1.0;
 // ---- light channels: 0 = baked (game sun, in AddUVs), 1 = live (MMD light), 2 = unlit (material/vertex colour only)
 int    SMS_Chan0Mode    < string UIName = "Ch0 mode (0 bake,1 live,2 unlit)"; string UIWidget = "Spinner"; int UIMin = 0; int UIMax = 2; > = 0;
-int    SMS_Chan1Mode    < string UIName = "Ch1 mode (0 bake,1 live,2 unlit)"; string UIWidget = "Spinner"; int UIMin = 0; int UIMax = 2; > = 0;
+// Channel 1 is the game's specular channel (GX_AF_SPEC on GX_LIGHT2): view-dependent, so live by default
+int    SMS_Chan1Mode    < string UIName = "Ch1 mode (0 bake,1 live,2 unlit)"; string UIWidget = "Spinner"; int UIMin = 0; int UIMax = 2; > = 1;
 float4 SMS_Chan0Tint    < string UIName = "Ch0 material tint"; string UIWidget = "Color"; > = float4(1, 1, 1, 1);
 float4 SMS_Chan1Tint    < string UIName = "Ch1 material tint"; string UIWidget = "Color"; > = float4(1, 1, 1, 1);
 float  SMS_Chan0Ambient < string UIName = "Ch0 ambient (live)"; string UIWidget = "Slider"; float UIMin = 0; float UIMax = 2; > = 1.0;
@@ -1085,7 +1090,11 @@ float4 SMS_VertexColor(float4 c)
     return lerp(float4(1,1,1,1), c, SMS_VertexColorStrength);
 }
 
-float SMS_SpecShininess < string UIName = "Specular shininess (live)"; string UIWidget = "Slider"; float UIMin = 1; float UIMax = 64; > = 16.0;
+// TLightCommon::setLight: GX_LIGHT2 = GXInitSpecularDir(sun) + GXInitLightShininess(50), the sun's colour
+float SMS_SpecShininess < string UIName = "Specular shininess (live)"; string UIWidget = "Slider"; float UIMin = 1; float UIMax = 128; > = 50.0;
+bool  SMS_SpecGameSun   < string UIName = "Specular from the game sun (else MMD light)"; > = true;
+static const float3 SMS_SUN_DIR = @@SUN_DIR@@;      // toward the scene.bin sun, MMD space
+static const float3 SMS_SUN_COLOR = @@SUN_COLOR@@;
 
 // ---- normals: the PMX carries the BMD's own normals exactly as the GX hardware decodes them.
 // GX does not renormalise normals, so neither do we (a uniform world scale is divided out).
@@ -1110,7 +1119,7 @@ float3 SMS_Light(int diffuseFn, float3 n, float4 pos)
 float3 SMS_LightSpec(int diffuseFn, float3 n, float4 pos)
 {
     float3 N = SMS_GXNormal(n, (float3x3)WorldMatrix);
-    float3 L = -LightDirection;
+    float3 L = SMS_SpecGameSun ? SMS_SUN_DIR : -LightDirection;
     float3 E = normalize(CameraPosition - mul(pos, WorldMatrix).xyz);
     float3 H = normalize(L + E);
     float x = dot(N, L) >= 0 ? saturate(dot(N, H)) : 0;
@@ -1119,7 +1128,7 @@ float3 SMS_LightSpec(int diffuseFn, float3 n, float4 pos)
     float d = dot(N, L);
     if (diffuseFn == 2) d = saturate(d);
     if (diffuseFn == 0) d = 1.0;
-    return LightDiffuse * d * att;
+    return (SMS_SpecGameSun ? SMS_SUN_COLOR : LightDiffuse) * d * att;
 }
 
 float2 SMS_TexMtx(float2 uv, float3 row0, float3 row1, float2 scroll)
@@ -1567,10 +1576,19 @@ def convert(path, outdir, scale, name, bmt=None, btks=(), tex_format='dds', kalp
             else:
                 col = tuple(x / 255 for x in mc[:3])
             diffuse = (0.0, 0.0, 0.0, 1.0); ambient = col; toon = tex_index('toon_unlit.bmp')
+        spec, power = (0.0, 0.0, 0.0), 5.0
+        c1 = m['chans'][2] if len(m['chans']) > 2 else None
+        if (c1 is not None and m['chancount'] >= 2 and c1['enable'] and c1['attnfn'] == 0 and c1['litmask'] & 0b100
+                and any(st['order'].get('chan') in (1, 3, 5) for st in m['stages']) and not mmd_unlit_mat(mi)):
+            # light channel 1 = the game's specular (GX_LIGHT2, shininess 50): MMD's own specular for plain MMD,
+            # power 25 ~ x^2 / (25 - 24 x^2) around the peak; colour = the channel's material colour
+            mc1 = m['matcolor'][1]
+            spec = tuple(x / 255 for x in mc1[:3]) if not c1['matsrc'] else (1.0, 1.0, 1.0)
+            power = SPEC_MMD_POWER
         if is_sky:
             flags &= ~(0x04 | 0x08)   # a sky dome must not cast or receive self-shadow
         mname = m['name'] if len(mat_split[mi]) == 1 else '%s@%s' % (m['name'], jnames[ji])
-        pmx_mats.append(dict(name=mname, name_en=mname, diffuse=diffuse,
+        pmx_mats.append(dict(name=mname, name_en=mname, diffuse=diffuse, specular=spec, power=power,
                              ambient=ambient, flags=flags, tex=ti, toon=toon,
                              memo='J3D mat %d  bone %s  billboard %s  fx\\%s.fx' % (
                                  mi, jnames[ji], bb_effective(ji, gm), sub_base(mi, ji, gm)),
@@ -1652,7 +1670,10 @@ def convert(path, outdir, scale, name, bmt=None, btks=(), tex_format='dds', kalp
             len(uvm_morphs), len(uvm_keys), vmd_path, err, '' if err < 1.5 * btk_tol else '  MISMATCH'))
 
     # ---- shaders
-    open(os.path.join(outdir, 'fx', 'sub', 'SMS_Common.fxsub'), 'w', encoding='utf-8').write(COMMON_FXSUB)
+    _sd = np.array([1, 1, -1.0]) * SUN_DIR_GAME; _sd = _sd / np.linalg.norm(_sd)
+    open(os.path.join(outdir, 'fx', 'sub', 'SMS_Common.fxsub'), 'w', encoding='utf-8').write(
+        COMMON_FXSUB.replace('@@SUN_DIR@@', 'float3(%.6f, %.6f, %.6f)' % tuple(_sd))
+                    .replace('@@SUN_COLOR@@', 'float3(%.6f, %.6f, %.6f)' % tuple(SUN_COLOR)))
     bb_file = '%s_billboard.fxsub' % name
     BL = ['// %s_billboard.fxsub - bone billboard settings for %s.pmx' % (name, name),
           '// Change a mode and reload the effect (MMEffect > reload).  Modes:',

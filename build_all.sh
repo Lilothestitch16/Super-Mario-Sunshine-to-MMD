@@ -22,6 +22,8 @@ for b in wave flagmonte flagredsun flagwhite; do
   if [ $b = wave ]; then python3 "$T/wave2pmx.py" /tmp/bti_build/$b.bti "$OUT/bti_pmx"      # TMapObjWave grid + shader
   else python3 "$T/bti2pmx.py" /tmp/bti_build/$b.bti -o "$OUT/bti_pmx"; fi
 done
+# every texture of every .bmd/.bdl/.bmt and .bti as .dds with the mip levels it has in the game
+python3 "$T/bmd2dds.py" "$IN" -o "$OUT/textures" || true
 for e in democannon_a democannon_b democannon_c democannon_d democannon_e ms_pinna_funsui; do
   src=$(f "$e.jpa"); [ -n "$src" ] && python3 "$T/jpa2pmx.py" "$src" -o "$OUT/effects" --bake
 done
@@ -39,6 +41,8 @@ done
 sc=$(f scene.bin)
 # flags at their scene.bin size (the game builds each flag's grid from its scale); before scene2pmx so placements link to them
 [ -n "$sc" ] && python3 "$T/flags2pmx.py" "$sc" "$OUT"
+# the fountains scene.bin places, one copy per placement with its position/rotation/scale built in (before scene2pmx links them)
+[ -n "$sc" ] && python3 "$T/jpaplace.py" "$sc" "$IN" "$OUT" --bake
 [ -n "$sc" ] && python3 "$T/scene2pmx.py" "$sc" "$OUT/scene" --models "$OUT"
 [ -n "$sc" ] && python3 "$T/scene2morph.py" "$sc" "$OUT/scene" --models "$OUT"
 # the game's sun models (model.bmd/.btk, glow.bmd/.btk/.brk, sun_lensfx.bmd): SUN_DIR, else a folder of them next to the inputs

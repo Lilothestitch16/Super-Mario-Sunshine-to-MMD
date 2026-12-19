@@ -17,7 +17,8 @@ import sms_scene
 from bmd2mmd import write_pmx
 
 S = np.diag([1.0, 1.0, -1.0])
-TYPE_LINKS = {'effectpinnafunsui': 'ms_pinna_funsui'}   # objects without a model name -> converted asset
+TYPE_LINKS = {'effectpinnafunsui': 'ms_pinna_funsui',   # objects without a model name -> converted asset
+              'effectbiancofunsui': 'ms_bia_funsui'}   # (TEffectPinnaFunsui / TEffectBiancoFunsui particle effects)
 ALIASES = {'woodbox': 'kibako', 'belldolpictv': 'belldolpic', 'belldolpicpolice': 'belldolpic',
            'billboard_sun': 'billboardsun', 'chipshine': 'chip_shine_model1'}
 
@@ -45,12 +46,31 @@ def flag_placed_name(desc):
     return re.sub(r'[^0-9a-z]+', '_', desc.lower()).strip('_')
 
 
+def effect_of(typ, model=None):
+    """the .jpa a placed object plays: TYPE_LINKS, or TMapObjWaterSpray's by its model name
+    ("WaterSprayCylinder" -> ms_shib_cyl1, otherwise ms_shib_cub1)"""
+    if (typ or '').lower() == 'mapobjwaterspray':
+        return 'ms_shib_cyl1' if (model or '') == 'WaterSprayCylinder' else 'ms_shib_cub1'
+    return TYPE_LINKS.get((typ or '').lower())
+
+
+def effect_placed_name(typ, desc, fallback=0, model=None):
+    """jpaplace's per-placement effect name: EffectPinnaFunsui "ピンナ噴水エフェクト 1" -> ms_pinna_funsui_1"""
+    eff = effect_of(typ, model)
+    if not eff:
+        return None
+    m = re.search(r'(\d+)\s*$', desc or '')
+    return '%s_%s' % (eff, m.group(1) if m else fallback)
+
+
 def placement_in_model(row):
     """True when the row's converted model already has the placement's position, rotation and scale built in
-    (flags2pmx's placed flags): the PMM then loads it at the origin"""
+    (flags2pmx's placed flags, jpaplace's placed effects): the PMM then loads it at the origin"""
     cm = row.get('converted_model') or ''
-    return row.get('type') == 'MapObjFlag' and bool(cm) and \
-        os.path.splitext(os.path.basename(cm))[0] == flag_placed_name(row.get('desc') or '')
+    stem = os.path.splitext(os.path.basename(cm))[0]
+    if row.get('type') == 'MapObjFlag':
+        return bool(cm) and stem == flag_placed_name(row.get('desc') or '')
+    return bool(cm) and stem == effect_placed_name(row.get('type'), row.get('desc'), model=row.get('model'))
 
 
 def scale_in_model(row):
@@ -215,8 +235,10 @@ def convert(path, outdir, scale=0.125, name='scene', models_dir=None, exclude=DE
         if n['type'] == 'MapObjFlag' and pl['model']:      # the flag built at this placement (flags2pmx)
             conv = known_models.get(flag_placed_name(n['desc'] or ''),
                                     known_models.get(flag_variant(pl['model'], pl['scale'][1], pl['scale'][2]), conv))
-        if not conv and n['type'].lower() in TYPE_LINKS:
-            conv = known_models.get(TYPE_LINKS[n['type'].lower()], '')
+        model = pl['model']
+        eff_ = effect_of(n['type'], model)
+        if not conv and eff_:     # the effect built at this placement (jpaplace), else the effect itself
+            conv = known_models.get(effect_placed_name(n['type'], n['desc'], model=model) or '', known_models.get(eff_, ''))
         rows.append(dict(bone=bones[bi]['name'], type=n['type'], desc=n['desc'], character=pl['character'],
                          model=pl['model'], group='/'.join(path_desc), pos=pl['pos'], rot=pl['rot'],
                          scale=pl['scale'], converted_model=conv))
