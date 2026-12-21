@@ -1,7 +1,8 @@
 """batch_bmd2mmd: convert a game folder (recursively) with every tool of the package, in this order:
 
   [n/N]     every .bmd -> PMX (bmd2mmd), with its .bmt, .btk (UV morphs + VMD) and .brk (TEV colour animation)
-            (the game's sun parts model/glow/sun_lensfx.bmd: left to the [sun] step, see --sun-parts-as-models)
+            (the game's sun parts model/glow/sun_lensfx.bmd too: plain PMX here, and placed copies by the [sun] step;
+             --no-sun-parts-as-models leaves them to the [sun] step only)
   [anim]    every .bck -> VMD, and every .btk that isn't a model's own -> UV-morph PMX + VMD (batch_anim2vmd / bck2vmd)
   [bmd2dds] every texture of every .bmd/.bdl/.bmt -> <outdir>/textures/<model>/*.dds and every .bti ->
             textures/<name>.dds, with exactly the mip levels it has in the game (bmd2dds; --bmd2dds-bti also saves
@@ -243,9 +244,10 @@ def main():
     ap.add_argument('--no-anim', action='store_true', help='skip .bck/.btk animations (batch_anim2vmd)')
     ap.add_argument('--anim-with-pmx', action='store_true', help='.bck: also write the matching PMX with scale morphs')
     ap.add_argument('--no-bti', action='store_true', help='skip standalone .bti textures (bti2png, bti2pmx)')
-    ap.add_argument('--sun-parts-as-models', action='store_true',
-                    help='also convert the game\'s sun parts (model/glow/sun_lensfx.bmd) as plain models in the model '
-                         'step (default: only the [sun] step\'s placed versions in sun/)')
+    ap.add_argument('--no-sun-parts-as-models', action='store_true',
+                    help='don\'t convert the game\'s sun parts (model/glow/sun_lensfx.bmd) as plain models in the model '
+                         'step; only the [sun] step\'s placed versions in sun/ (default: both)')
+    ap.add_argument('--sun-parts-as-models', action='store_true', help=argparse.SUPPRESS)   # the default now; kept for old command lines
     ap.add_argument('--no-tex', action='store_true',
                     help='skip [tex]: the textures of every .bmd/.bdl/.bmt/.tex0/.brres as .dds in <outdir>/textures (tex2dds)')
     ap.add_argument('--bmd2dds-bti', action='store_true',
@@ -291,20 +293,25 @@ def main():
     failed, mismatched = [], []
     n_steps = 0
     with open(log_path, 'w', encoding='utf-8') as log:
-        # the game's sun parts are converted by the [sun] step into sun/sun_model, sun_glow, sun_lensfx, with the
-        # game's placement code (locked to the sun on screen, flare along the sun - screen-centre line); a plain
-        # model-step copy of them would just sit at the origin, so it is only made with --sun-parts-as-models
-        sun_by_step = {} if (a.no_sun or a.sun_parts_as_models or not scenes) else {
+        # the game's sun parts are converted here like any model (model/model.pmx, glow/glow.pmx,
+        # sun_lensfx/sun_lensfx.pmx, at the origin) and again by the [sun] step into sun/sun_model, sun_glow,
+        # sun_lensfx with the game's placement code; --no-sun-parts-as-models leaves them to the [sun] step only
+        sun_by_step = {} if (a.no_sun or not a.no_sun_parts_as_models or not scenes) else {
             os.path.abspath(v[0]): k for p_, _ in models for k, v in sun2pmx.find_part_files(os.path.dirname(p_)).items()
             if os.path.abspath(v[0]) in sun_parts}
+        sun_step_dirs = set() if (a.no_sun or not scenes) else {
+            os.path.normcase(os.path.abspath(os.path.join(a.outdir, 'sun', d_))) for d_ in ('sun_model', 'sun_glow', 'sun_lensfx')}
         for i, (path, rel) in enumerate(models, 1):
             name = os.path.splitext(os.path.basename(path))[0]
             label = os.path.join(rel, name)
             out = os.path.join(a.outdir, rel, name)
+            if os.path.normcase(os.path.abspath(out)) in sun_step_dirs:
+                # sun/sun_lensfx.bmd would land in sun/sun_lensfx/, where the [sun] step writes its placed copy
+                out = os.path.join(a.outdir, rel, 'plain', name); label = os.path.join(rel, 'plain', name)
             if os.path.abspath(path) in sun_by_step:
                 part = sun_by_step[os.path.abspath(path)]
                 line = '[%d/%d] %s: ok  the game\'s sun part -> sun/%s/%s.pmx by the [sun] step (placed like the game; ' \
-                       '--sun-parts-as-models also converts it here)' % (i, len(models), label, part, part)
+                       'without --no-sun-parts-as-models it is also converted here)' % (i, len(models), label, part, part)
                 log.write(line + '\n\n'); say(line)
                 continue
             buf = io.StringIO()
