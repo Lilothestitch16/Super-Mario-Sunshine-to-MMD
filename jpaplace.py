@@ -19,7 +19,7 @@ Scale: the fountains build the effect matrix from position and rotation only (TE
 the game never scales them; jpaplace applies the scene.bin scale anyway (positions and velocities x scale, particle
 size x the cube root of its product).  --no-scale follows the game.  The stock Delfino scene.bin has (1, 1, 1).
 
-usage: jpaplace.py scene.bin <folder with the .jpa files> <out> [--bake [--bake-frames N]] [--no-scale] [--scale 0.125]
+usage: jpaplace.py scene.bin <folder with the .jpa files> <out> [--bake [--bake-frames N]] [--no-scale] [--scale 0.05]
 """
 import os, re, sys, struct, argparse
 import sms_scene, scene2pmx, jpa2pmx
@@ -73,7 +73,7 @@ def find_jpa(eff, dirs):
     return None
 
 
-def convert(scene_path, jpa_dirs, out, bake=False, bake_frames=None, apply_scale=True, scale=0.125):
+def convert(scene_path, jpa_dirs, out, bake=False, bake_frames=None, apply_scale=True, scale=0.05):
     """-> list of (placed name, status). Effects whose .jpa isn't found are reported, not raised."""
     jpa_dirs = [jpa_dirs] if isinstance(jpa_dirs, str) else list(jpa_dirs)
     res = []
@@ -99,6 +99,6 @@ if __name__ == '__main__':
     ap.add_argument('scene'); ap.add_argument('jpa_dir'); ap.add_argument('out')
     ap.add_argument('--bake', action='store_true'); ap.add_argument('--bake-frames', type=int)
     ap.add_argument('--no-scale', action='store_true', help='ignore the scene.bin scale, as the game does')
-    ap.add_argument('--scale', type=float, default=0.125)
+    ap.add_argument('--scale', type=float, default=0.05)
     a = ap.parse_args()
     convert(a.scene, a.jpa_dir, a.out, a.bake, a.bake_frames, not a.no_scale, a.scale)

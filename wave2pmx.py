@@ -17,7 +17,7 @@ the model's "center" bone: moving or rotating it moves the whole sea surface (gr
 Follow camera = 1 the grid slides under the camera instead, still in the center bone's space.  Without MME the PMX
 shows the flat grid, which is skinned to "center" as well.
 
-usage: wave2pmx.py wave.bti|wave.dds outdir [--stage N] [--scale 0.125]       (writes <outdir>/wave/)
+usage: wave2pmx.py wave.bti|wave.dds outdir [--stage N] [--scale 0.05]       (writes <outdir>/wave/)
 """
 import os, argparse, shutil, zlib
 import numpy as np
@@ -103,7 +103,7 @@ def grid_offsets():
     return xs, zs
 
 
-def convert(src, outdir, stage=None, scale=0.125):
+def convert(src, outdir, stage=None, scale=0.05):
     d = os.path.join(outdir, 'wave'); os.makedirs(os.path.join(d, 'tex'), exist_ok=True)
     if src.lower().endswith('.bti'):
         import j3d, gxtex, dds
@@ -148,6 +148,6 @@ if __name__ == '__main__':
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('src', help='wave.bti (or an already converted wave.dds)'); ap.add_argument('outdir')
     ap.add_argument('--stage', type=int, help='SMS stage number for the wave heights (TMapObjWave::load); default 30/25')
-    ap.add_argument('--scale', type=float, default=0.125)
+    ap.add_argument('--scale', type=float, default=0.05)
     a = ap.parse_args()
     convert(a.src, a.outdir, a.stage, a.scale)

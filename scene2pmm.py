@@ -10,7 +10,7 @@ MMD stores model paths as given: pass --root with the folder this package lives 
 Windows machine (e.g. --root "C:\\MMD\\UserFile\\SMS") to get absolute paths MMD can open
 directly; without it paths are relative to the .pmm.
 
-usage: scene2pmm.py scene.bin package_dir out.pmm [--root WINPATH] [--scale 0.125]
+usage: scene2pmm.py scene.bin package_dir out.pmm [--root WINPATH] [--scale 0.05]
                    [--no-stage] [--with-rig] [--max-models 255]
 """
 import os, sys, math, struct, argparse, csv
@@ -186,7 +186,7 @@ def write_pmm(path, instances, camera, light):
     return len(w.b)
 
 
-def build(scene_path, pkg, out_pmm, root=None, scale=0.125, stage=True, with_rig=False, max_models=255):
+def build(scene_path, pkg, out_pmm, root=None, scale=0.05, stage=True, with_rig=False, max_models=255):
     rows, _ = scene2pmx.convert(scene_path, '/tmp/_scene2pmm_rig', scale, 'scene', pkg, exclude=())   # the project keeps every model
     out_dir = os.path.dirname(os.path.abspath(out_pmm))
 
@@ -257,9 +257,10 @@ def build(scene_path, pkg, out_pmm, root=None, scale=0.125, stage=True, with_rig
     sun = np.array([200000.0, 500000.0, -200000.0]); direction = -sun / np.linalg.norm(sun)
     light = dict(color=(154 / 255,) * 3, direction=tuple(direction))
     mario = next((r for r in rows if r['type'] == 'Mario'), None)
-    la = (S @ np.asarray(mario['pos'] if mario else (0, 300, 7400), float) * scale) + np.array([0, 15.0, 0])
-    camera = dict(look_at=tuple(la), distance=-120.0, angle=(math.radians(10), 0.0, 0.0),
-                  position=tuple(la + np.array([0, 0, -120.0])))
+    # camera behind Mario's spawn: 120 game units up, 960 back (6 / 48 MMD units at scale 0.05)
+    la = (S @ np.asarray(mario['pos'] if mario else (0, 300, 7400), float) * scale) + np.array([0, 120.0 * scale, 0])
+    camera = dict(look_at=tuple(la), distance=-960.0 * scale, angle=(math.radians(10), 0.0, 0.0),
+                  position=tuple(la + np.array([0, 0, -960.0 * scale])))
     size = write_pmm(out_pmm, instances, camera, light)
     nonunit = sum(1 for i in instances if any(abs(s - 1) > 1e-3 for s in i['scale']))
     print('%s: %d models placed (%d stage), %d bytes -> %s%s%s' % (
@@ -274,7 +275,7 @@ if __name__ == '__main__':
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('scene'); ap.add_argument('package'); ap.add_argument('pmm')
     ap.add_argument('--root', help='Windows folder of the package, for absolute model paths')
-    ap.add_argument('--scale', type=float, default=0.125)
+    ap.add_argument('--scale', type=float, default=0.05)
     ap.add_argument('--no-stage', action='store_true'); ap.add_argument('--with-rig', action='store_true')
     ap.add_argument('--max-models', type=int, default=255)
     a = ap.parse_args()

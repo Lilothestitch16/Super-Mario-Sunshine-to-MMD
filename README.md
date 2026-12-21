@@ -53,7 +53,7 @@ tools/ bmd2mmd.py, j3d.py, gxtex.py  - converter source; re-run on other SMS .bm
 
 PMX allows at most 4 additional UVs. Each UV layer now has its own slot, and Light Channel 0's four values use the free zw halves of the two UV-layer slots. Models without TEX1/TEX2 get their TEX0 UVs there, and unused channels are white, so every PMX (stage models, props, flags, the scene rig and particle carriers) has the same layout. Particle carriers reuse AddUV1/AddUV3 for particle data. No file here has a CLR1 vertex color stream. If one does, it feeds Light Channel 1's vertex source in the bake.
 
-Coordinates: Z mirrored to MMD's left-handed space, scale 0.125 (1 game cm = 1/8 MMD unit, so Mario ≈ Miku height).
+Coordinates: Z mirrored to MMD's left-handed space, scale 0.05 by default (1 game unit = 0.05 MMD units, so the whole plaza is 20× smaller than in the game). Every tool takes `--scale`, and the batch passes its `--scale` to every step, scene.bin included; `--scale 0.125` gives the old size (Mario ≈ Miku height). To change the units of files that are already converted without the game files, use `tools/rescale_mmd.py` (below).
 Triangle winding was checked against the authored normals (99.9 % agreement).
 
 ## Vertex normals (exact from the BMD)
@@ -171,7 +171,7 @@ map.pmx has a **material morph `Hide_Interiors`** (facial panel "Other") that ma
 scene.bin is the stage's JDrama object tree: nested groups of actors, each with a type, a Japanese description, position, rotation (degrees), scale, and character/model names. The reader detects group nodes from the file structure, so every group class is handled.
 - **Left out by default: coins, water-hit coins, lights, Shine Sprites and the Ambient Group.** 159 of scene.bin's 403 objects (106 `Coin` incl. the invisible ones, 7 `CoinBlue`, 19 `WaterHitHideObj` 水ヒットコイン water-hit coins, 15 `Light`, 12 `Shine`) are not written to scene.pmx, its CSV/JSON or the scene2morph files; a group left empty by this (the Light Group) is dropped too. The `Ambient Group` (`AmbAry`, with its 6 `AmbColor` ambient colours, which have no position) is dropped as a whole, so it no longer appears as an empty bone. `--exclude` picks the categories (`coins`, `watercoins`, `lights`, `shines`, `ambient`, comma-separated, or `none` / `all`); `--exclude none` gives the full rig as before. `scene2pmm.py` is not affected: the PMM still places the coin and Shine models.
 - **scene/scene.pmx** is a bone-only rig: 244 objects become 262 bones, counting the group bones.
-  - **Position:** each object is a bone at its position, converted the same way as the models (Z mirrored, scale 0.125), so it lines up with map.pmx.
+  - **Position:** each object is a bone at its position, converted the same way as the models (Z mirrored, scale 0.05), so it lines up with map.pmx.
   - **Rotation:** stored as the bone's **local axes**, and the bone tail points along the object's up axis.
   - **Hierarchy:** groups become parent bones, so moving a group bone moves everything in it.
   - **Bone names:** each bone uses the game's description, e.g. `palm 3`, `マンホール`, `マリオ`. The English name field holds the object type.
@@ -183,7 +183,7 @@ scene.bin is the stage's JDrama object tree: nested groups of actors, each with 
 - Checked against map.pmx: Mario, the cannon and all NPCs sit exactly on the ground surface beneath them.
 
 ```
-python tools/scene2pmx.py scene.bin outdir [--scale 0.125] [--name scene] [--models <folder of converted models>] [--exclude coins,lights,shines,ambient,watercoins|none]
+python tools/scene2pmx.py scene.bin outdir [--scale 0.05] [--name scene] [--models <folder of converted models>] [--exclude coins,lights,shines,ambient,watercoins|none]
 ```
 
 ## Texture animation as UV morphs + VMD (`--btk-mode uvmorph`)
@@ -200,7 +200,7 @@ The same scene.bin placements as morphs instead of bones. **scene/scene_morph_01
 - **`R###_<description>`** (Rotation): a bone morph that rotates it by the object's rotation.
 - **`S###_<description>`** (Scale): a vertex morph on the marker that stretches it by the object's scale. PMX bone morphs can't scale, so the marker carries it.
 
-Weight 1.0 is the game value, 0 is neutral, and values in between blend. Same conversion as the rig (Z mirrored, x0.125, rotation S*R*S). Each **scene/scene_morph_NN.vmd** keys every morph that differs from neutral to 1.0 at frame 0, so loading a pair puts its objects where the game does. Load every PMX with its own VMD. **scene_morph_map.csv** maps each morph name to its object (MMD and VMD address names by their first 15 Shift-JIS bytes, so bones and morphs are named an index plus a truncated description, unique within those bytes).
+Weight 1.0 is the game value, 0 is neutral, and values in between blend. Same conversion as the rig (Z mirrored, ×scale (0.05), rotation S*R*S). Each **scene/scene_morph_NN.vmd** keys every morph that differs from neutral to 1.0 at frame 0, so loading a pair puts its objects where the game does. Load every PMX with its own VMD. **scene_morph_map.csv** maps each morph name to its object (MMD and VMD address names by their first 15 Shift-JIS bytes, so bones and morphs are named an index plus a truncated description, unique within those bytes).
 - 239 objects -> 368 morphs, all keyed (coins, water-hit coins, lights and Shine Sprites left out, as in scene2pmx; `--exclude none` gives 398 objects -> 556 morphs). The 5 conductor manager nodes (`FruitsBoatManager`, `MonteMAManager`, `MonteMDManager`, `MonteWManager`, `EffectColumWaterManager`) have no transform; their payload is text. `scene2pmx.py` lets them through as ~0-scale objects, so `scene2morph.py` skips them.
 - Every run reads the PMX and VMD back, applies the morph weights the way MMD does and compares each marker vertex with the game transform (local vertex, scale, rotate, translate, then convert): max error 3.9e-07 (float32).
 - **Chunked by default.** One file with all 398 objects (399 bones, 556 morphs) makes MikuMikuDance hang on load, so the scene is written as PMX/VMD pairs of 50 objects (`--chunk 50`, the default: 5 pairs, `scene_morph_01` to `scene_morph_05`). `--chunk N` changes the size and `--chunk 0` writes one big file. `scene_morph_map.csv` lists which file each object is in. Load all the PMX files in one MMD project, each with its own VMD.
@@ -216,7 +216,7 @@ Weight 1.0 is the game value, 0 is neutral, and values in between blend. Same co
 - `scene/scene_split/` (the older hand-split pieces) has been removed: it still held the coins, lights and Shine Sprites. Use the pairs in `scene/`.
 
 ```
-python tools/scene2morph.py scene.bin outdir [--scale 0.125] [--name scene] [--marker 0.5] [--chunk 50] [--merge] [--compact|--no-compact] [--models <converted models>] [--exclude coins,lights,shines,ambient,watercoins|none]
+python tools/scene2morph.py scene.bin outdir [--scale 0.05] [--name scene] [--marker 0.5] [--chunk 50] [--merge] [--compact|--no-compact] [--models <converted models>] [--exclude coins,lights,shines,ambient,watercoins|none]
 python tools/scene2morph.py --merge-only DIR [--name scene]
 ```
 It also writes the bone rig (`scene.pmx`, CSV, JSON), so pass `--models` to keep the model links. `build_all.sh` runs it, and `batch_bmd2mmd.py` converts a `scene.bin` found in its input folder (`--no-scene` skips it).
@@ -252,7 +252,7 @@ Tested on a game-style folder (scene.bin, map.bmd, the sun folder with `glow.brk
 ## Batch animation converter (`tools/batch_anim2vmd.py`)
 Converts every `.bck` and `.btk` in a folder (recursively) to VMD. Each animation is matched to its `.bmd` by name (`democannon_dom.bck` → `democannon_dom.bmd`, then `democannon.bmd`; a `prefix-` is ignored; a model in the same folder wins; failing that, a same-folder model sharing the first name part, so `eggyoshi_true.bck` finds `eggyoshi_normal.bmd`) Animations the game shares between models are listed from the decomp: `billboardrot.bck` and `billboardrotrev.bck` go to `billboardsun.bmd` (or `billboarddol.bmd`).
 ```
-python tools/batch_anim2vmd.py <input folder> <outdir> [--scale 0.125] [--model MODEL.bmd] [--map ANIM=MODEL ...]
+python tools/batch_anim2vmd.py <input folder> <outdir> [--scale 0.05] [--model MODEL.bmd] [--map ANIM=MODEL ...]
                                  [--bck-only | --btk-only] [--with-pmx] [--btk-loops N] [--btk-tol 1e-4] [-v]
 ```
 - **.bck → `<outdir>/<sub folder>/<anim>.vmd`**, bone keys as `bck2vmd.py` writes them. The BCK's joint count must equal the model's, so an animation never gets applied to the wrong skeleton (`democannon_dom.bck` fails with a clear message until `democannon_dom.bmd` is present). One exception, as in the game: when the model of the **same name** has fewer joints than the BCK has tracks, the first tracks drive its joints and the rest are unused (`shipdolpic.bck` has 3 tracks, `ShipDolpic.bmd` 1 joint), and the status line says so. Joints with scale tracks get `<joint>_sx/_sy/_sz` morph keys; `--with-pmx` also writes the matching PMX (built with `--scale-morphs all`) in `<outdir>/<sub folder>/<anim>/`.
@@ -264,7 +264,7 @@ python tools/batch_anim2vmd.py <input folder> <outdir> [--scale 0.125] [--model 
 - **Stage:** sky (at the scene's Sky position), sun billboard, map, sea, seaindirect.
 - **Placed objects (100):** 18 + 5 palms, 13 manholes, 12 crates, 12 Shine Sprites, 7 coins, 7 blue coins, 4 sun billboards, 4 weathercocks, 9 flags, 3 Pinna fountain effects, 2 bells, the cannon, the monument, the fence and the Shine chip.
 
-**Placement:** each model is placed with an initial keyframe on its root bone, using the scene.bin translation and rotation (Z mirrored, ×0.125). It's corrected for models whose root bone isn't at the origin. Checked against the scene placements: the maximum vertex error is 5e-4 units.
+**Placement:** each model is placed with an initial keyframe on its root bone, using the scene.bin translation and rotation (Z mirrored, ×scale (0.05)). It's corrected for models whose root bone isn't at the origin. Checked against the scene placements: the maximum vertex error is 5e-4 units.
 
 **Camera and light:** the camera looks at Mario's spawn point. The light uses the game's object sun direction at MMD's default intensity. Ground shadow is off; self-shadow is on.
 
@@ -298,7 +298,7 @@ Given the game's sun folder, `sun2pmx` converts its three models with `bmd2mmd` 
 | `sun/sun_glow/` | glow.bmd + glow.btk + glow.brk | `TLensGlow` | flat on the screen at the sun's screen position, 0.02 screen pixels (of 448) per model unit (`--sunset`: 0.02–0.03 by visibility); `.brk` flickers its konst colours on a 30-frame loop; TEV colour 0 alpha = 0 up to 2 of 17 visible points, then EaseOut(0, 255, (visible − 2) / 15); hidden beyond 1.5 screens |
 | `sun/sun_lensfx/` | sun_lensfx.bmd | `TLensFlare` | at the sun, scale (60, 60, 80), its Z axis aimed at the point on the near plane (10 units) at −30000 × the sun's screen position, so the 11 billboarded elements run from just past the sun through the screen centre to the far side; alpha = EaseOut(75 × visibility, 255, visibility), 0 beyond 1.75 screens, hidden beyond 3 |
 
-- **Placement:** all three follow `sun.pmx`'s `sun` bone (or the scene position if `sun.pmx` isn't loaded). **Distance** stands for the game's 250,000 units: everything is scaled with it around the camera, so the picture is the same at any distance. A numeric check over 40 random cameras (fov 20–60°, 4:3 and 16:9) puts every vertex on the same pixel at Distance 9000, 2000 and 31250 (= the game's 1:1), the glow at exactly the game's screen size, and every flare element on the line through the sun and the screen centre.
+- **Placement:** all three follow `sun.pmx`'s `sun` bone (or the scene position if `sun.pmx` isn't loaded). **Distance** stands for the game's 250,000 units: everything is scaled with it around the camera, so the picture is the same at any distance. A numeric check over 40 random cameras (fov 20–60°, 4:3 and 16:9) puts every vertex on the same pixel at Distance 9000, 2000 and 31250 (= the game's 1:1 at scale 0.125; the default Distance is the game's 72,000 units × scale, 3600 at 0.05), the glow at exactly the game's screen size, and every flare element on the line through the sun and the screen centre.
 - **Visibility:** the game counts how many of 17 points around the sun aren't covered by geometry and fades the glow and flare by that. An MMD effect can't read that, so a **Visibility** slider (1 = sun in the open) stands in for it; keyframe it where buildings cover the sun. The game's frame-to-frame easing of these fades is left out.
 - **Billboards:** the BMD's billboard bones (2 in model, 2 in glow, 11 in sun_lensfx) are kept, as in every bmd2mmd model (`<part>_billboard.fxsub`).
 - **`SunModelScale` morph** (all three parts, facial panel "Other"): scales the whole model about its origin by the SunModel's scale × 0.4, i.e. scene.bin's 30 → **12** on every axis, the size `TSunModel` draws (the raw 30 would be 2.5× too big). It is for plain MMD and other effects; the package's effects place and size the sun themselves, so they take the morph back out first (`SMS_PRE_ANCHOR`, before the billboard) and the picture is the same at any morph weight. In the game only the sun model is scaled by the SunModel; the glow and flare have their own fixed scales (0.02 on screen, 60/60/80), which the effects apply. `bmd2mmd.py --model-scale-morph NAME=SX[,SY,SZ]` adds such a morph to any model.
@@ -457,13 +457,13 @@ The flag placements in scene.bin carry scales like 1×8×2, but the game doesn't
 ## Re-running
 To convert a whole folder of `.bmd` files (recursively), keeping the BMD normals and checking each written PMX against its source:
 ```
-python tools/batch_bmd2mmd.py <input folder> <outdir> [--scale 0.125] [--tex dds|png] [--no-anim] [--no-bti] [--no-jpa] [--no-jpa-bake] [--no-ddsmips] [--no-flags] [--no-sun] [--no-sun-scale-morph] [--no-pmm] [--sun-model FILE] [--sun-texture FILE] [--pmm-name NAME] [--validate] [-v]
+python tools/batch_bmd2mmd.py <input folder> <outdir> [--scale 0.05] [--tex dds|png] [--no-anim] [--no-bti] [--no-jpa] [--no-jpa-bake] [--no-ddsmips] [--no-flags] [--no-sun] [--no-sun-scale-morph] [--no-pmm] [--sun-model FILE] [--sun-texture FILE] [--pmm-name NAME] [--validate] [-v]
 ```
 A same-named `.bmt` / `.btk` next to a model is applied automatically. A `scene.bin` is converted too: it is looked for in the input folder, then up to 4 folders above it (in the game's layout it sits above the model folders), or give it with `--scene path/to/scene.bin`; `--no-scene` skips it. Failures don't stop the batch; see `batch_log.txt`.
 
 One model at a time:
 ```
-python tools/bmd2mmd.py some_model.bmd outdir --name name [--scale 0.125] [--bmt some_model.bmt] [--btk anim.btk ...] [--btk-mode shader|uvmorph] [--brk anim.brk ...] [--tex dds|png]
+python tools/bmd2mmd.py some_model.bmd outdir --name name [--scale 0.05] [--bmt some_model.bmt] [--btk anim.btk ...] [--btk-mode shader|uvmorph] [--brk anim.brk ...] [--tex dds|png]
        [--billboard JOINT=MODE ...] [--hide-morph NAME=JOINT[,JOINT...] | --no-hide-morphs] [--normalize-normals] [--smooth-angle DEG] [--mmd-unlit auto|all|none] [--sky|--no-sky]
 python tools/bti2png.py *.bti -o outdir [--format dds|png]   (DDS by default)
 python tools/sun2pmx.py scene.bin package_dir [--texture sun.bti] [--sun-dir DIR | --sun-model model.bmd] [--sunset]
@@ -508,3 +508,14 @@ python tools/bmd2dds.py <folder or files>... [-o <outdir>] [--bti] [--png] [--fl
 - **Finding the game's sun (batch):** `model.bmd` counts as the sun when it is in a folder named `sun`, or next to `glow.bmd` or `sun_lensfx.bmd` (a flat folder of game files). Before, a flat folder fell back to the generated stand-in disc, the hard white circle, and the real rays, halo and lens flare were left unplaced.
 - **Sun parts in the model step:** when a scene.bin is converted and the game's sun files are found, the model step no longer makes plain copies of `model.bmd`, `glow.bmd` and `sun_lensfx.bmd`. Plain copies just sit at the origin, which is what made the sun look wrong. Their lines point to `sun/sun_model`, `sun/sun_glow` and `sun/sun_lensfx`, which the `[sun]` step builds with the game's placement code (core, rays and halo locked to the sun on screen, flare rings along the sun–screen-centre line, the SunModelScale morph) and `scene.pmm` loads after `sun/sun.pmx`, with its stand-in disc off. `--sun-parts-as-models` makes the plain copies as well. Without a scene.bin (or with `--no-sun`) they are converted as ordinary models, as before.
 - **sun.pmx on its own:** its stand-in disc is automatic (`Generated disc` = -1). It draws while neither `sun_model.pmx` nor `sun_glow.pmx` is loaded, so `sun.pmx` alone shows a sun, and hides once the game's own sun models are loaded. 0 forces it off, 1 on. `sun.pmx` needs MMEffect, and the sun sits in the scene.bin sun's direction (high in the sky), so look up to see it.
+
+## Changing the units of converted files (rescale_mmd.py)
+
+The default scale is 0.05 (it was 0.125). Rerunning `batch_bmd2mmd.py` on the game files rebuilds everything at the new size. For files you converted earlier and don't want to rebuild:
+
+```
+python tools/rescale_mmd.py <files or folders> --from 0.125 --to 0.05
+```
+
+It scales PMX lengths (vertices, SDEF, bones and tails, vertex/bone/impulse morphs, rigid bodies, joints), VMD bone translations and camera distances, the bone rest positions in bmd2mmd's shaders (`M##_Origin`) and jpa2pmx's `UNITS`, in place, keeping a `.bak` copy (`--no-backup` to skip). Rebuild the scene files, flags, wave, sun and placed effects from scene.bin instead; their shaders hold more positions. bti2pmx planes aren't in game units, so leave them out.
+

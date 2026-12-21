@@ -30,7 +30,7 @@ whole model x the SunModel's scene.bin scale x 0.4 (30 -> 12) at weight 1 (--no-
              sun_glow, sun_lensfx, placed by the game's own code on MMD's camera
   scene2morph  PMX with Translation/Rotation/Scale morphs + VMD, linked to the converted models and flags
 
-usage: python batch_bmd2mmd.py <input folder or .bmd> <outdir> [--scale 0.125] [--tex dds|png]
+usage: python batch_bmd2mmd.py <input folder or .bmd> <outdir> [--scale 0.05] [--tex dds|png]
 
 Output: <outdir>/<sub folders of input>/<model>/<model>.pmx (plus tex/, fx/, .emd).
 A <model>.bmt or <model>.btk next to a .bmd is applied automatically. A .btk becomes PMX UV morphs plus
@@ -220,7 +220,7 @@ def check_normals(bmd, V, pmx_path, scale):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('input'); ap.add_argument('outdir')
-    ap.add_argument('--scale', type=float, default=0.125)
+    ap.add_argument('--scale', type=float, default=0.05)
     ap.add_argument('--tex', choices=['dds', 'png'], default='dds')
     ap.add_argument('--smooth-angle', type=float, default=60.0, help='only for geometry without BMD normals')
     ap.add_argument('--scene', metavar='SCENE.BIN', help='scene.bin to convert (default: found in the input folder or up to 4 folders above it)')

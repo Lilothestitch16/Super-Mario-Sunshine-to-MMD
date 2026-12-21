@@ -6,7 +6,7 @@ MMD's skinning reproduce them (Z mirrored, same scale as bmd2mmd).  VMD bones ca
 joints with scale tracks get per-axis vertex-morph keys "<joint>_sx/_sy/_sz" (weight 1 - s),
 which bmd2mmd adds to the PMX with --scale-morphs.
 
-usage: bck2vmd.py model.bmd anim.bck out.vmd [--scale 0.125] [--model-name NAME] [--bmt X.bmt]
+usage: bck2vmd.py model.bmd anim.bck out.vmd [--scale 0.05] [--model-name NAME] [--bmt X.bmt]
 """
 import struct, math, argparse, os
 import numpy as np
@@ -115,7 +115,7 @@ def write_vmd(path, model_name, frames, scale_morph_joints):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('bmd'); ap.add_argument('bck'); ap.add_argument('vmd')
-    ap.add_argument('--scale', type=float, default=0.125)
+    ap.add_argument('--scale', type=float, default=0.05)
     ap.add_argument('--model-name'); ap.add_argument('--bmt')
     a = ap.parse_args()
     bmd = j3d.BMD(a.bmd)

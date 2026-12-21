@@ -16,7 +16,7 @@ A BTK's VMD moves UV morphs that only exist in a PMX converted from the same .bt
 so every .btk gets its own converted model folder. A <model>.bmt next to the .bmd is applied. Tracks that are not plain UV
 transforms (env/projection maps) are reported and stay in the shader. If no track can be a morph, no VMD is written.
 
-usage: python batch_anim2vmd.py <input folder> <outdir> [--scale 0.125] [--model MODEL.bmd] [--map ANIM=MODEL ...]
+usage: python batch_anim2vmd.py <input folder> <outdir> [--scale 0.05] [--model MODEL.bmd] [--map ANIM=MODEL ...]
                                  [--bck-only | --btk-only] [--with-pmx] [--btk-loops N] [--btk-tol 1e-4] [-v]
 
 Failures don't stop the batch; see batch_anim_log.txt. The exit status is 1 if anything failed.
@@ -207,7 +207,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('input', help='folder with .bck/.btk (and their .bmd), or a single animation file')
     ap.add_argument('outdir')
-    ap.add_argument('--scale', type=float, default=0.125)
+    ap.add_argument('--scale', type=float, default=0.05)
     ap.add_argument('--model', metavar='MODEL.bmd', help='use this model for every animation')
     ap.add_argument('--map', action='append', default=[], metavar='ANIM=MODEL',
                     help='model for one animation (name or path of the animation, path of the .bmd); repeatable')

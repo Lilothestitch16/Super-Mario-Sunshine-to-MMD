@@ -172,6 +172,7 @@ def tri_list(typ, n):
     return []  # quads/lines/points unused in SMS map data
 
 
+DEFAULT_SCALE = 0.05     # game units -> MMD units (all the tools' default: Delfino Plaza ~ 1000 MMD units across)
 SUN_DIR_GAME = np.array([200000.0, 500000.0, 200000.0])   # scene.bin 太陽（オブジェクト）
 SUN_COLOR = np.array([1.0, 1.0, 1.0])
 SPEC_SHININESS = 50.0   # TLightCommon::mShininess (src/MarioUtil/LightUtil.cpp): GXInitLightShininess(GX_LIGHT2, 50)
@@ -1738,7 +1739,7 @@ def convert(path, outdir, scale, name, bmt=None, btks=(), tex_format='dds', kalp
 if __name__ == '__main__':
     ap = argparse.ArgumentParser()
     ap.add_argument('bmd'); ap.add_argument('outdir')
-    ap.add_argument('--scale', type=float, default=0.125, help='game units -> MMD units (default 0.125: 1 cm = 1/8 MMD unit, Mario ~ Miku height)')
+    ap.add_argument('--scale', type=float, default=DEFAULT_SCALE, help='game units -> MMD units (default %g)' % DEFAULT_SCALE)
     ap.add_argument('--name')
     ap.add_argument('--tex', choices=['dds', 'png'], default='dds', help='texture output format (default dds with mipmaps)')
     ap.add_argument('--kalpha-morph', type=int, action='append', default=[], metavar='N',

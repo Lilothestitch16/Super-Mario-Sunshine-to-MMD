@@ -6,7 +6,7 @@ Every placed object gets a bone at the origin, a small arrow-shaped marker mesh 
   R###_<desc>  Rotation     bone morph: rotates it by the object's rotation
   S###_<desc>  Scale        vertex morph on the marker: stretches it by the object's scale (PMX bone morphs can't scale)
 Weight 1.0 is the game value, 0 is the neutral pose and values in between blend. Same conversion as scene2pmx
-(Z mirrored, default scale 0.125, rotation S*R*S).  The VMD keys every morph that differs from neutral to 1.0 at
+(Z mirrored, default scale 0.05, rotation S*R*S).  The VMD keys every morph that differs from neutral to 1.0 at
 frame 0, so loading it puts every object where the game does.  Bone and morph names are unique within their
 first 15 Shift-JIS bytes (what MMD and VMD address); the CSV maps each name to its object.
 
@@ -17,7 +17,7 @@ in one panel made the merged file crash MMD on load). Numbers are global, so chu
 Not placements and skipped: manager nodes whose payload is text, not a transform (tiny scale).
 Left out by default (as in scene2pmx): coins, water-hit coins, lights, Shine Sprites and the Ambient Group; --exclude none keeps them.
 
-usage: scene2morph.py scene.bin outdir [--scale 0.125] [--name scene] [--marker 0.5] [--models DIR] [--frame 0] [--chunk 50] [--merge]
+usage: scene2morph.py scene.bin outdir [--scale 0.05] [--name scene] [--marker 0.5] [--models DIR] [--frame 0] [--chunk 50] [--merge]
                       [--exclude coins,lights,shines,ambient,watercoins|none]
        scene2morph.py --merge-only DIR [--name scene]
 
@@ -235,7 +235,7 @@ DEFAULT_CHUNK = 50      # objects per PMX/VMD pair; one 398-object file (556 mor
 MMD_MORPH_LIMIT = 255
 
 
-def convert(path, outdir, scale=0.125, name='scene', marker_size=0.5, models_dir=None, frame=0, chunk=DEFAULT_CHUNK,
+def convert(path, outdir, scale=0.05, name='scene', marker_size=0.5, models_dir=None, frame=0, chunk=DEFAULT_CHUNK,
             only_linked=False, exclude=scene2pmx.DEFAULT_EXCLUDE):
     """chunk = objects per PMX (0 = all in one). exclude = scene2pmx.EXCLUDE_TYPES categories to leave out (default
     coins, water-hit coins, lights, Shine Sprites, Ambient Group; () keeps all). Returns the worst read-back error."""
@@ -247,7 +247,7 @@ def convert(path, outdir, scale=0.125, name='scene', marker_size=0.5, models_dir
     return emit(rows, os.path.basename(path), outdir, scale, name, marker_size, frame, chunk)
 
 
-def emit(rows, srcname, outdir, scale=0.125, name='scene', marker_size=0.5, frame=0, chunk=DEFAULT_CHUNK):
+def emit(rows, srcname, outdir, scale=0.05, name='scene', marker_size=0.5, frame=0, chunk=DEFAULT_CHUNK):
     """Write the morph PMX/VMD files and the map CSV for already-read placement rows (as scene2pmx.convert returns
     them, or as saved in scene_objects.json). Non-placements are skipped. Returns the worst read-back error."""
     skipped = [r for r in rows if not is_placement(r)]
@@ -616,7 +616,7 @@ def merge(indir, name='scene', outdir=None, parts=None, compact=None):
 if __name__ == '__main__':
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('scene', nargs='?'); ap.add_argument('outdir', nargs='?')
-    ap.add_argument('--scale', type=float, default=0.125)
+    ap.add_argument('--scale', type=float, default=0.05)
     ap.add_argument('--name', default='scene')
     ap.add_argument('--marker', type=float, default=0.5, help='marker size in MMD units (carries the Scale morph)')
     ap.add_argument('--models', help='folder of converted models, to link objects to their PMX (as scene2pmx)')

@@ -18,7 +18,7 @@ scene2pmx/scene2pmm link each flag placement to its placed PMX, so the PMM loads
 Textures: <texture>.bti found (case-insensitively, in sub folders too) under --bti DIR, e.g. the game's
 scene/mapObj/; else the package's bti_pmx/<texture>/tex/<texture>.dds (as bti2pmx made it).
 
-usage: flags2pmx.py scene.bin package_dir [--bti DIR] [--scale 0.125]
+usage: flags2pmx.py scene.bin package_dir [--bti DIR] [--scale 0.05]
 """
 import os, math, argparse, shutil, zlib
 import numpy as np
@@ -97,7 +97,7 @@ def flutter_x(sy, sz, cols, i, j, phase_deg):
     return FLUTTER_AMP * sz * (j / cols) * math.sin(math.radians(ang))
 
 
-def build(tex, tex_src, sy, sz, outdir, scale=0.125, placements=()):
+def build(tex, tex_src, sy, sz, outdir, scale=0.05, placements=()):
     """the flag of this texture and size at the origin (<variant>.pmx), plus one PMX per placement
     [(desc, game pos, game rot)] with that position and rotation built in (<desc>.pmx, e.g. flagwhite_0.pmx)"""
     name = variant_name(tex, sy, sz)
@@ -193,7 +193,7 @@ def find_texture(tex, pkg, bti_dirs=()):
     return dds_ if os.path.exists(dds_) else None
 
 
-def convert(scene_path, pkg, bti_dir=None, scale=0.125):
+def convert(scene_path, pkg, bti_dir=None, scale=0.05):
     """bti_dir: a folder or a list of folders to search for the flag .bti files. Returns {(tex, sy, sz): name}
     for the sizes written; sizes without a texture are reported and skipped."""
     done = {}
@@ -224,6 +224,6 @@ if __name__ == '__main__':
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('scene'); ap.add_argument('package')
     ap.add_argument('--bti', help='folder with the flag .bti files (default: textures already in bti_pmx/)')
-    ap.add_argument('--scale', type=float, default=0.125)
+    ap.add_argument('--scale', type=float, default=0.05)
     a = ap.parse_args()
     convert(a.scene, a.package, a.bti, a.scale)

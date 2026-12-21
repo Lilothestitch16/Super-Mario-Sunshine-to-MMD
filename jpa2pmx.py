@@ -11,7 +11,7 @@ With --bake it also writes <name>_baked.pmx + <name>_baked.vmd (bone keys) + <na
 fade and UV-scroll morph keys): the same particles simulated ahead of time, as crossed quads that play in plain
 MikuMikuDance without MME (see jpa_bake.py).  The .fx still works on the baked PMX.
 
-usage: jpa2pmx.py effect.jpa [...] -o outdir [--scale 0.125] [--max-particles 1024] [--bake [--bake-frames N]]
+usage: jpa2pmx.py effect.jpa [...] -o outdir [--scale 0.05] [--max-particles 1024] [--bake [--bake-frames N]]
 """
 import os, math, struct, argparse, zlib
 import numpy as np
@@ -115,7 +115,7 @@ def place_matrix(place):
     return R @ np.diag(sc), sc
 
 
-def convert(path, outdir, scale=0.125, max_particles=1024, bake=False, bake_frames=None, place=None, stem=None):
+def convert(path, outdir, scale=0.05, max_particles=1024, bake=False, bake_frames=None, place=None, stem=None):
     """place: dict(pos, rot (degrees), scale) of a scene.bin placement, built into the files (emitter bone at the
     position, the rotation and scale inside the emitter); stem: output file name (default: the effect name)"""
     r = jpa.parse(path)
@@ -689,7 +689,7 @@ technique ZplotTec  < string MMDPass = "zplot";     > { }
 if __name__ == '__main__':
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('files', nargs='+'); ap.add_argument('-o', '--outdir', default='.')
-    ap.add_argument('--scale', type=float, default=0.125)
+    ap.add_argument('--scale', type=float, default=0.05)
     ap.add_argument('--max-particles', type=int, default=1024)
     ap.add_argument('--bake', action='store_true',
                     help='also write <name>_baked.pmx + _baked.vmd (bones) + _baked_morph.vmd (size/fade/UV morphs) '

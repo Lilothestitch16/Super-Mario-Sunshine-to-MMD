@@ -26,13 +26,13 @@ geometry; MMD effects can't read that, so a "Visibility" slider (1 = in the open
 frame-to-frame easing of the fades is left out.  With the real models, sun.pmx's generated disc is off by default.
 This makes:
   * a PMX with one quad and two bones: センター and "sun" (rest position = SunModel
-    position, Z mirrored, x0.125).  Move the "sun" bone to move the sun.
+    position, Z mirrored, x0.05 by default).  Move the "sun" bone to move the sun.
   * an .fx that keeps the quad facing the camera and places it along the camera->sun
     direction at a fixed distance inside the sky dome (so MMD's far clip never cuts it and
     stage geometry still occludes it), with constant angular size.
 The sprite is a generated disc + glow; pass --texture sun.bti (or .png/.dds) to use real art.
 
-usage: sun2pmx.py scene.bin outdir [--texture FILE] [--scale 0.125] [--sun-model model.bmd] [--fovy 50]
+usage: sun2pmx.py scene.bin outdir [--texture FILE] [--scale 0.05] [--sun-model model.bmd] [--fovy 50]
                   [--sun-dir DIR] [--sunset]
 """
 import os, re, struct, argparse, shutil, math
@@ -69,7 +69,7 @@ float4x4 SunBone           : CONTROLOBJECT < string name = "(self)"; string item
 bool     GameSunModel      : CONTROLOBJECT < string name = "sun_model.pmx"; >;
 bool     GameSunGlow       : CONTROLOBJECT < string name = "sun_glow.pmx"; >;
 
-float SunDistance < string UIName = "Distance (inside sky)"; string UIWidget = "Slider"; float UIMin = 100; float UIMax = 20000; > = 9000;
+float SunDistance < string UIName = "Distance (inside sky)"; string UIWidget = "Slider"; float UIMin = %(dist_min)g; float UIMax = %(dist_max)g; > = %(dist)g;
 float SunRadiusDeg < string UIName = "Disc radius (deg)"; string UIWidget = "Slider"; float UIMin = 0.2; float UIMax = 20; > = %(radius).4f;
 float GlowScale < string UIName = "Glow size"; string UIWidget = "Slider"; float UIMin = 1; float UIMax = 10; > = 4.0;
 float3 SunColor < string UIName = "Sun colour"; string UIWidget = "Color"; > = float3(1.0, 0.97, 0.85);
@@ -158,7 +158,7 @@ bool     SMS_SunCtlOn : CONTROLOBJECT < string name = "sun.pmx"; >;
 float4x4 SMS_Proj     : PROJECTION;
 static const float3 SMS_SUN_SCENE = %(pos)s;
 static const float  SMS_UNIT = %(unit)s;          // MMD units per game unit of the converted model
-float SunDistance   < string UIName = "Distance (game 250000)"; string UIWidget = "Slider"; float UIMin = 100; float UIMax = 30000; > = %(dist)s;
+float SunDistance   < string UIName = "Distance (game 250000)"; string UIWidget = "Slider"; float UIMin = %(dist_min)s; float UIMax = %(dist_max)s; > = %(dist)s;
 float SunVisibility < string UIName = "Visibility (1 = open)";  string UIWidget = "Slider"; float UIMin = 0; float UIMax = 1; > = 1.0;
 float3 SMS_SunDir()   { return normalize((SMS_SunCtlOn ? SMS_SunCtl[3].xyz : SMS_SUN_SCENE) - CameraPosition); }
 float3 SMS_SunPos()   { return CameraPosition + SMS_SunDir() * SunDistance; }
@@ -262,14 +262,19 @@ def hlsl_v(v):
     return 'float3(%s)' % ', '.join('%.6g' % x for x in v)
 
 
-def convert_parts(sun_dir, d, sun_mmd, rot, scl, scale=0.125, dist=9000.0, sunset=False):
+SUN_GAME_DIST = 72000.0   # where the sun is drawn, in game units from the camera: inside the sky dome at any scale
+
+
+def convert_parts(sun_dir, d, sun_mmd, rot, scl, scale=0.05, dist=None, sunset=False):
+    dist = SUN_GAME_DIST * scale if dist is None else dist
     """convert the game's sun models in sun_dir into d/<part>/ with their placement code. Returns the parts made."""
     import bmd2mmd, contextlib, io, scene2pmx
     parts = find_part_files(sun_dir)
     S = np.diag([1.0, 1.0, -1.0])
     Rm = S @ scene2pmx.rot_matrix(rot) @ S                     # column-vector rotation in MMD space
     game_scl = np.array(scl, float) * GAME_SCALE_FACTOR                 # what TSunModel draws: scene scale x 0.4
-    common = ANCHOR_COMMON % dict(pos=hlsl_v(sun_mmd), unit='%.6g' % scale, dist='%g' % dist, mscl=hlsl_v(game_scl))
+    common = ANCHOR_COMMON % dict(pos=hlsl_v(sun_mmd), unit='%.6g' % scale, dist='%g' % dist, mscl=hlsl_v(game_scl),
+                                  dist_min='%g' % (dist / 90.0), dist_max='%g' % (dist * 3.3))
     vals = dict(rot=tuple(rot), scl=hlsl_v(np.array(scl) * GAME_SCALE_FACTOR),
                 rotm='{ %s }' % ', '.join(hlsl_v(r) for r in Rm.T),            # row-vector form: v' = mul(v, R^T)
                 glow0='%.4g' % (10 * 0.002), glow1='%.4g' % ((15 if sunset else 10) * 0.002))
@@ -292,7 +297,7 @@ def convert_parts(sun_dir, d, sun_mmd, rot, scl, scale=0.125, dist=9000.0, sunse
     return made
 
 
-def convert(scene_path, outdir, texture=None, scale=0.125, sun_model=None, fovy=GAME_FOVY, sun_dir=None, sunset=False):
+def convert(scene_path, outdir, texture=None, scale=0.05, sun_model=None, fovy=GAME_FOVY, sun_dir=None, sunset=False):
     pos, rot, scl = find_sun(scene_path)
     if sun_dir is None and sun_model and find_part_files(os.path.dirname(os.path.abspath(sun_model))):
         sun_dir = os.path.dirname(os.path.abspath(sun_model))        # model.bmd's folder holds the other parts
@@ -326,6 +331,7 @@ def convert(scene_path, outdir, texture=None, scale=0.125, sun_model=None, fovy=
     open(os.path.join(d, 'sun.fx'), 'w', encoding='utf-8').write(FX % dict(
         src=os.path.basename(scene_path), gpos=tuple(round(x, 1) for x in pos), gscale=tuple(round(x, 2) for x in scl),
         has_tex=1 if tex else 0, tex=tex or '', radius=radius, how=how,
+        dist=SUN_GAME_DIST * scale, dist_min=SUN_GAME_DIST * scale / 90.0, dist_max=SUN_GAME_DIST * scale * 2.2,
         gen=-1 if sun_dir and find_part_files(sun_dir) else 1))
     write_emd(os.path.join(d, 'sun.emd'), 'sun.fx')
     print('SunModel at game %s (scale %s) -> %s  [%s]' % (tuple(round(x) for x in pos), tuple(scl),
@@ -341,7 +347,7 @@ def convert(scene_path, outdir, texture=None, scale=0.125, sun_model=None, fovy=
 if __name__ == '__main__':
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('scene'); ap.add_argument('outdir')
-    ap.add_argument('--texture'); ap.add_argument('--scale', type=float, default=0.125)
+    ap.add_argument('--texture'); ap.add_argument('--scale', type=float, default=0.05)
     ap.add_argument('--sun-model', help='the game\'s sun/model.bmd; its folder is used as --sun-dir')
     ap.add_argument('--fovy', type=float, default=GAME_FOVY,
                     help='field of view for the size estimate without --sun-model (default %(default)s, the game\'s)')

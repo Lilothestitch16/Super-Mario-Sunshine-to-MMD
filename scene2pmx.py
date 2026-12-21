@@ -1,7 +1,7 @@
 """scene2pmx: Super Mario Sunshine scene.bin -> PMX "placement rig".
 
 Every placed object in the JDrama scene tree becomes a bone at its position
-(same coordinate conversion as bmd2mmd: Z mirrored, default scale 0.125), with
+(same coordinate conversion as bmd2mmd: Z mirrored, default scale 0.05), with
 its rotation stored as the bone's local axes and its tail pointing along the
 object's local +Y.  Groups become parent bones, so the tree is preserved and
 each IdxGroup gets its own display frame.  Mario spawn points and lights are
@@ -9,7 +9,7 @@ included.  Coins, water-hit coins, lights, Shine Sprites and the Ambient Group a
 rotation (degrees) and scale for every object, plus which converted model
 folder (if any) the object uses.
 
-usage: scene2pmx.py scene.bin outdir [--scale 0.125] [--name scene] [--models DIR] [--exclude coins,lights,shines,ambient,watercoins|none]
+usage: scene2pmx.py scene.bin outdir [--scale 0.05] [--name scene] [--models DIR] [--exclude coins,lights,shines,ambient,watercoins|none]
 """
 import os, re, sys, math, json, csv, struct, argparse
 import numpy as np
@@ -153,7 +153,7 @@ def rot_matrix(deg):
     return Rz @ Ry @ Rx
 
 
-def convert(path, outdir, scale=0.125, name='scene', models_dir=None, exclude=DEFAULT_EXCLUDE):
+def convert(path, outdir, scale=0.05, name='scene', models_dir=None, exclude=DEFAULT_EXCLUDE):
     """exclude: categories of EXCLUDE_TYPES to leave out (default coins, lights, Shine Sprites; () keeps everything).
     Groups that only held excluded objects are dropped too."""
     root = sms_scene.load(path)
@@ -309,7 +309,7 @@ def strip_additional_uv(path, out=None):
 if __name__ == '__main__':
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('scene'); ap.add_argument('outdir')
-    ap.add_argument('--scale', type=float, default=0.125)
+    ap.add_argument('--scale', type=float, default=0.05)
     ap.add_argument('--name', default='scene')
     ap.add_argument('--models', help='folder of converted models, to link objects to their PMX')
     ap.add_argument('--exclude', default=','.join(DEFAULT_EXCLUDE), metavar='CATS',

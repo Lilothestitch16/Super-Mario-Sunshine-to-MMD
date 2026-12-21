@@ -4,12 +4,13 @@
 set -e
 IN=${1:-.}; OUT=${2:-out}; T=$(dirname "$0")
 f() { ls "$IN/$1" "$IN"/*-"$1" 2>/dev/null | head -1; }   # exact name, optionally with a "<prefix>-" upload hash
-conv() { name=$1; shift; src=$(f "$name.bmd"); [ -n "$src" ] && python3 "$T/bmd2mmd.py" "$src" "$OUT/$name" --name "$name" "$@"; }
+conv() { name=$1; shift; src=$(f "$name.bmd"); if [ -n "$src" ]; then python3 "$T/bmd2mmd.py" "$src" "$OUT/$name" --name "$name" "$@"; fi; }
 conv map
-conv sky --bmt "$(f sky.bmt)" --btk "$(f sky.btk)"
-conv sea --btk "$(f sea.btk)"
-conv seaindirect --btk "$(f seaindirect.btk)"
-conv kibako --bmt "$(f kibako.bmt)"
+opt() { o=$1; p=$(f "$2"); [ -n "$p" ] && echo "$o $p"; true; }     # an optional --bmt/--btk only when the file is there
+conv sky $(opt --bmt sky.bmt) $(opt --btk sky.btk)
+conv sea $(opt --btk sea.btk)
+conv seaindirect $(opt --btk seaindirect.btk)
+conv kibako $(opt --bmt kibako.bmt)
 conv belldolpic --kalpha-morph 0
 conv monumentshine --kalpha-morph 0
 for n in democannon basket dptmontefence dptweathercock manhole palmleaf palmnormal \
